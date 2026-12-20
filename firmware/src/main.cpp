@@ -40,8 +40,11 @@ static constexpr int PIN_LCD_DC    = 45;
 static constexpr int PIN_LCD_CS    = 21;
 static constexpr int PIN_LCD_BL    = 46;
 
-static constexpr int PIN_TP_SDA    = 41;
-static constexpr int PIN_TP_SCL    = 42;
+// Official Waveshare ESP32-S3-Touch-LCD-1.54 CST816 Touch pins
+static constexpr int PIN_TP_SDA    = 42;
+static constexpr int PIN_TP_SCL    = 41;
+static constexpr int PIN_TP_RST    = 47;
+static constexpr int PIN_TP_INT    = 48;
 static constexpr uint8_t CST816_ADDR = 0x15;
 
 // Colors (RGB565)
@@ -55,18 +58,34 @@ static constexpr uint16_t C_WHITE    = 0xFFFF;
 static constexpr uint16_t C_GRAY     = 0x8C71;
 static constexpr uint16_t C_GOOGLE   = 0x4C7F;  // Blue
 static constexpr uint16_t C_APPLE    = 0xD6BA;  // Silver
+static constexpr uint16_t C_CYAN     = 0x07FF;
+static constexpr uint16_t C_YELLOW   = 0xFFE0;
+static constexpr uint16_t C_BTN_NAV  = 0x2965;
 
 enum BeaconMode : uint8_t { MODE_OK = 0, MODE_SOS = 1 };
 enum NetworkSlot : uint8_t { SLOT_GOOGLE = 0, SLOT_APPLE = 1 };
+enum UiPage : uint8_t { PAGE_BEACON = 0, PAGE_RADAR = 1 };
 
 static BeaconMode  currentMode = MODE_OK;
 static NetworkSlot currentSlot = SLOT_GOOGLE;
+static UiPage      currentPage = PAGE_BEACON;
 static bool        screenOn    = true;
 static unsigned long lastUiTouch = 0;
 static unsigned long lastSlotSwitch = 0;
 static unsigned long lastBatDraw = 0;
 static const unsigned long SCREEN_TIMEOUT_MS = 8000;
+static const unsigned long RADAR_TIMEOUT_MS  = 25000;
 static const unsigned long SLOT_DURATION_MS  = 5000;
+
+struct RadarStats {
+  int bleTotal   = 0;
+  int bleAndroid = 0;  // Google (0x00E0) / Samsung (0x0075) / 0xFEAA
+  int bleApple   = 0;  // Apple (0x004C)
+  int bestRssi   = -127;
+  int wifiTotal  = 0;
+  int wifiOpen   = 0;
+};
+static RadarStats lastRadar;
 
 static SPIClass spiLcd(FSPI);
 static Adafruit_ST7789 tft(&spiLcd, PIN_LCD_CS, PIN_LCD_DC, PIN_LCD_RST);
@@ -105,8 +124,8 @@ static bool readTouch(int16_t &x, int16_t &y) {
   uint8_t yl = Wire.read();
 
   if (fingers == 0 || fingers > 2) return false;
-  x = ((xh & 0x0F) << 8) | xl;
-  y = ((yh & 0x0F) << 8) | yl;
+  x = 239 - (((xh & 0x0F) << 8) | xl);  // Waveshare 1.54" CST816 180° rotation fix
+  y = 239 - (((yh & 0x0F) << 8) | yl);
   return true;
 }
 
@@ -177,24 +196,109 @@ static void drawUi(const char *toast = nullptr) {
 
   drawNetworkBadge();
 
-  // Big Touch Buttons (Bottom half: y = 132..226)
-  tft.fillRoundRect(12, 132, 104, 94, 14, currentMode == MODE_OK ? C_OK : C_OK_DARK);
-  tft.fillRoundRect(124, 132, 104, 94, 14, currentMode == MODE_SOS ? C_SOS : C_SOS_DARK);
+  // Big Touch Buttons (y = 126..190)
+  tft.fillRoundRect(12, 126, 104, 64, 12, currentMode == MODE_OK ? C_OK : C_OK_DARK);
+  tft.fillRoundRect(124, 126, 104, 64, 12, currentMode == MODE_SOS ? C_SOS : C_SOS_DARK);
 
   tft.setTextColor(C_WHITE);
   tft.setTextSize(3);
-  tft.setCursor(44, 168);
+  tft.setCursor(44, 148);
   tft.print("OK");
-  tft.setCursor(148, 168);
+  tft.setCursor(148, 148);
   tft.print("SOS");
 
+  // Bottom Navigation Button: Live Signal Radar
+  tft.fillRoundRect(12, 198, 216, 34, 10, C_BTN_NAV);
+  tft.drawRoundRect(12, 198, 216, 34, 10, C_CYAN);
+  tft.setTextColor(C_CYAN);
+  tft.setTextSize(2);
+  tft.setCursor(40, 208);
+  tft.print("SIGNAL RADAR");
+
   if (toast) {
-    tft.fillRect(0, 120, 240, 12, C_BG);
+    tft.fillRect(0, 114, 240, 11, C_BG);
     tft.setTextSize(1);
     tft.setTextColor(C_WHITE);
-    tft.setCursor(18, 121);
+    tft.setCursor(18, 115);
     tft.print(toast);
   }
+}
+
+static void drawRadarPage(bool scanning) {
+  tft.fillScreen(C_BG);
+  drawStatusHeader();
+
+  if (scanning) {
+    // Minimal radar rings while scanning
+    tft.drawCircle(120, 118, 62, C_OK_DARK);
+    tft.drawCircle(120, 118, 42, C_OK_DARK);
+    tft.drawCircle(120, 118, 22, C_OK);
+    tft.drawLine(58, 118, 182, 118, C_OK_DARK);
+    tft.drawLine(120, 56, 120, 180, C_OK_DARK);
+    tft.fillCircle(120, 118, 4, C_CYAN);
+    tft.setTextSize(2);
+    tft.setTextColor(C_CYAN);
+    tft.setCursor(44, 196);
+    tft.print("SCANNING RF...");
+    return;
+  }
+
+  // Coverage rating badge
+  const char *rating = "LOW";
+  uint16_t ratingColor = C_SOS;
+  if (lastRadar.bleAndroid >= 3 || lastRadar.bleTotal >= 8 || lastRadar.wifiOpen > 0) {
+    rating = "STRONG";
+    ratingColor = C_OK;
+  } else if (lastRadar.bleAndroid >= 1 || lastRadar.bleTotal >= 3) {
+    rating = "FAIR";
+    ratingColor = C_YELLOW;
+  }
+
+  tft.fillRoundRect(16, 38, 208, 30, 8, ratingColor);
+  tft.setTextSize(2);
+  tft.setTextColor(ratingColor == C_YELLOW ? C_BG : C_WHITE);
+  tft.setCursor(32, 46);
+  tft.printf("RELAY: %s", rating);
+
+  // Clean stats rows
+  tft.setTextSize(2);
+  tft.setTextColor(C_CYAN);
+  tft.setCursor(16, 78);
+  tft.printf("BLE Total : %d", lastRadar.bleTotal);
+
+  tft.setTextColor(C_GOOGLE);
+  tft.setCursor(16, 100);
+  tft.printf("Android/S : %d", lastRadar.bleAndroid);
+
+  tft.setTextColor(C_APPLE);
+  tft.setCursor(16, 122);
+  tft.printf("Apple/iOS : %d", lastRadar.bleApple);
+
+  tft.setTextColor(lastRadar.wifiOpen > 0 ? C_OK : C_GRAY);
+  tft.setCursor(16, 144);
+  tft.printf("WiFi Open : %d/%d", lastRadar.wifiOpen, lastRadar.wifiTotal);
+
+  tft.setTextColor(C_GRAY);
+  tft.setCursor(16, 166);
+  if (lastRadar.bestRssi > -127) {
+    tft.printf("Best RSSI : %ddB", lastRadar.bestRssi);
+  } else {
+    tft.print("Best RSSI : --");
+  }
+
+  // Bottom buttons: SCAN (left) | BACK (right)
+  tft.fillRoundRect(12, 194, 104, 38, 10, C_BTN_NAV);
+  tft.drawRoundRect(12, 194, 104, 38, 10, C_CYAN);
+  tft.setTextColor(C_CYAN);
+  tft.setTextSize(2);
+  tft.setCursor(40, 206);
+  tft.print("SCAN");
+
+  tft.fillRoundRect(124, 194, 104, 38, 10, C_BTN_NAV);
+  tft.drawRoundRect(124, 194, 104, 38, 10, C_WHITE);
+  tft.setTextColor(C_WHITE);
+  tft.setCursor(152, 206);
+  tft.print("BACK");
 }
 
 // ---------------------------------------------------------------------------
@@ -408,6 +512,65 @@ static void dumpEventLog() {
   }
   Serial.println("=== EVENT LOG END ===");
 }
+static void runSignalRadar() {
+  currentPage = PAGE_RADAR;
+  setScreen(true);
+  drawRadarPage(true);
+
+  // Pause our beacon briefly so the radio can scan cleanly
+  BLEAdvertising adv = BLE.getAdvertising();
+  adv.stop();
+  delay(40);
+
+  RadarStats st;
+  BLEScan scan = BLE.getScan();
+  scan.clearResults();
+  BLEScan::Results results = scan.startBlocking(2500);
+  st.bleTotal = static_cast<int>(results.size());
+
+  for (size_t i = 0; i < results.size(); i++) {
+    BLEAdvertisedDevice dev = results.getDevice(i);
+    int rssi = dev.getRSSI();
+    if (rssi > st.bestRssi) st.bestRssi = rssi;
+
+    uint16_t mfgId = dev.getManufacturerCompanyId();
+    if (mfgId == 0x004C) {
+      st.bleApple++;
+    } else if (mfgId == 0x00E0 || mfgId == 0x0075 ||
+               dev.isAdvertisingService(BLEUUID(static_cast<uint16_t>(0xFEAA)))) {
+      st.bleAndroid++;
+    }
+  }
+  scan.clearResults();
+
+  // Immediately resume our Google Find Hub beacon!
+  startBleSlot(currentMode, currentSlot);
+
+  // Quick Wi-Fi scan for total & open APs
+  WiFi.mode(WIFI_STA);
+  WiFi.disconnect(true);
+  int wn = WiFi.scanNetworks(/*async=*/false, /*show_hidden=*/false);
+  if (wn > 0) {
+    st.wifiTotal = wn;
+    for (int i = 0; i < wn; i++) {
+      if (WiFi.encryptionType(i) == WIFI_AUTH_OPEN) st.wifiOpen++;
+    }
+  }
+  WiFi.scanDelete();
+  WiFi.mode(WIFI_OFF);
+
+  lastRadar = st;
+  drawRadarPage(false);
+  lastUiTouch = millis();
+
+  char summary[96];
+  snprintf(summary, sizeof(summary),
+           "[RADAR] BLE=%d (Android=%d Apple=%d) WiFi=%d/%d open Best=%ddBm",
+           st.bleTotal, st.bleAndroid, st.bleApple,
+           st.wifiOpen, st.wifiTotal, st.bestRssi);
+  logEvent(summary);
+}
+
 static void setMode(BeaconMode newMode, bool tryWifiOnSos = true) {
   currentMode = newMode;
   currentSlot = SLOT_GOOGLE;
@@ -452,8 +615,19 @@ void setup() {
   // Lower CPU clock slightly (160MHz keeps ST7789 + Touch snappy & saves power)
   setCpuFrequencyMhz(160);
 
-  // Init Touch I2C
+  // Reset & Init CST816 Touch over I2C (SDA=42, SCL=41, RST=47, INT=48)
+  pinMode(PIN_TP_INT, INPUT_PULLUP);
+  pinMode(PIN_TP_RST, OUTPUT);
+  digitalWrite(PIN_TP_RST, LOW);
+  delay(20);
+  digitalWrite(PIN_TP_RST, HIGH);
+  delay(100);
   Wire.begin(PIN_TP_SDA, PIN_TP_SCL);
+  Wire.setClock(400000);
+  Wire.beginTransmission(CST816_ADDR);
+  uint8_t tpErr = Wire.endTransmission();
+  Serial.printf("[TOUCH] CST816 (0x15) init err=%u (%s)\n",
+                tpErr, tpErr == 0 ? "DETECTED!" : "NOT FOUND");
 
   // Init ST7789 240x240 IPS LCD
   spiLcd.begin(PIN_LCD_SCLK, -1, PIN_LCD_MOSI, PIN_LCD_CS);
@@ -476,7 +650,7 @@ void setup() {
 void loop() {
   static unsigned long pwrPressStart = 0;
 
-  // Serial commands: 'L' = dump event log, 'C' = clear, 'B' = print raw battery ADC
+  // Serial commands: 'L' = dump log, 'C' = clear, 'B' = raw battery, 'R' = run radar
   if (Serial.available()) {
     char cmd = static_cast<char>(Serial.read());
     if (cmd == 'L' || cmd == 'l') {
@@ -488,6 +662,17 @@ void loop() {
       uint32_t rawMv = analogReadMilliVolts(PIN_BAT_ADC);
       Serial.printf("[BAT] raw_gpio1_mv=%lu pct=%d%%\n",
                     static_cast<unsigned long>(rawMv), readBatteryPercent());
+    } else if (cmd == 'R' || cmd == 'r') {
+      runSignalRadar();
+    } else if (cmd == 'T' || cmd == 't') {
+      Serial.println("[I2C] Scanning SDA=42 SCL=41...");
+      for (uint8_t addr = 1; addr < 127; addr++) {
+        Wire.beginTransmission(addr);
+        if (Wire.endTransmission() == 0) {
+          Serial.printf("  Found I2C device at 0x%02X\n", addr);
+        }
+      }
+      Serial.println("[I2C] Scan done.");
     }
   }
 
@@ -514,8 +699,10 @@ void loop() {
     drawStatusHeader();
   }
 
-  // 3. Auto-dim screen to save battery
-  if (screenOn && (millis() - lastUiTouch >= SCREEN_TIMEOUT_MS)) {
+  // 3. Auto-dim screen to save battery (longer timeout on Radar page)
+  unsigned long timeout = (currentPage == PAGE_RADAR) ? RADAR_TIMEOUT_MS : SCREEN_TIMEOUT_MS;
+  if (screenOn && (millis() - lastUiTouch >= timeout)) {
+    currentPage = PAGE_BEACON;
     setScreen(false);
   }
 
@@ -524,20 +711,38 @@ void loop() {
   if (readTouch(tx, ty)) {
     if (!screenOn) {
       setScreen(true);
-      drawUi();
+      if (currentPage == PAGE_RADAR) drawRadarPage(false);
+      else drawUi();
       delay(250);
-    } else if (ty >= 125) {
+    } else if (currentPage == PAGE_BEACON) {
       lastUiTouch = millis();
-      if (tx < 120) {
-        Serial.println("[TOUCH] OK");
-        setMode(MODE_OK, false);
-      } else {
-        Serial.println("[TOUCH] SOS");
-        setMode(MODE_SOS, true);
+      if (ty >= 122 && ty <= 192) {
+        if (tx < 120) {
+          Serial.println("[TOUCH] OK");
+          setMode(MODE_OK, false);
+        } else {
+          Serial.println("[TOUCH] SOS");
+          setMode(MODE_SOS, true);
+        }
+        delay(300);
+      } else if (ty > 192) {
+        Serial.println("[TOUCH] SIGNAL RADAR");
+        runSignalRadar();
+        delay(300);
       }
-      delay(300);
-    } else {
+    } else if (currentPage == PAGE_RADAR) {
       lastUiTouch = millis();
+      if (ty >= 190) {
+        if (tx < 120) {
+          Serial.println("[TOUCH] RADAR RESCAN");
+          runSignalRadar();
+        } else {
+          Serial.println("[TOUCH] RADAR BACK");
+          currentPage = PAGE_BEACON;
+          drawUi();
+        }
+        delay(300);
+      }
     }
   }
 

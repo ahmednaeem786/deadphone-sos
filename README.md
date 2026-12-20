@@ -55,6 +55,15 @@ deadphone-sos/
    python cloud-watcher/watcher.py
    ```
 
+## Roadmap (Pending)
+
+- **Auto Fall / Impact SOS** (`QMI8658` 6-axis IMU @ `0x6B`) with 15s cancel countdown + motion-adaptive BLE interval
+- **Emergency Info / ICE Screen** (name, blood type, allergies, emergency contact + QR code)
+- **Wi-Fi Voice Memo SOS** (`ES7210` dual mic @ `0x40`) — email short `.wav` note over Wi-Fi
+- **USB MicroSD Card Reader Mode** (native USB-OTG Mass Storage)
+- **Periodic Open Wi-Fi Auto-Retry in `SOS` mode** (auto-sends direct email when walking into range)
+- **Apple Find My Dual-Network Slot** (already coded; flip `ENABLE_APPLE_BEACON 1` once `keys/account.json` is generated)
+
 ## Security Notice
 
 Never commit anything from `keys/`, `backups/`, `.env`, or `*.bin` files. Always keep this repository **private** if you store deployment configs or run GitHub Actions.
