@@ -706,15 +706,11 @@ void loop() {
     setScreen(false);
   }
 
-  // 4. Touch input (CST816)
+  // 4. Touch input (CST816) — ONLY active while screen is awake (Power button wakes!)
+  // Prevents accidental pocket / keychain wakes and taps completely.
   int16_t tx = 0, ty = 0;
-  if (readTouch(tx, ty)) {
-    if (!screenOn) {
-      setScreen(true);
-      if (currentPage == PAGE_RADAR) drawRadarPage(false);
-      else drawUi();
-      delay(250);
-    } else if (currentPage == PAGE_BEACON) {
+  if (screenOn && readTouch(tx, ty)) {
+    if (currentPage == PAGE_BEACON) {
       lastUiTouch = millis();
       if (ty >= 122 && ty <= 192) {
         if (tx < 120) {

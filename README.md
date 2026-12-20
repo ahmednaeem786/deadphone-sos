@@ -35,7 +35,7 @@ When your phone dies or has no service, turn on the box, tap **`OK`** or **`SOS`
 - **Instant Saved + Open Public Wi-Fi SMTP Fallback:**
   - When **`SOS`** is triggered, checks any saved Wi-Fi networks in gitignored `keys/wifi_secrets.h` and up to 3 strongest open public Wi-Fis, verifying real SMTP delivery per network before falling back to BLE.
 - **1.54" 240×240 Color Touch UI (`ST7789` + `CST816`):**
-  - Big green **`OK`** and red **`SOS`** touch buttons, live active mode banner, calibrated **Battery %** header (`1:2` divider on `GPIO 1`), and **8s auto-dim** backlight (tap anywhere or short-press Power to wake).
+  - Big green **`OK`** and red **`SOS`** touch buttons, live active mode banner, calibrated **Battery %** header (`1:2` divider on `GPIO 1`), and **8s auto-dim** backlight (**Power-button-only wake** so keys/pocket fabric never trigger accidental touches).
   - **600ms hold-to-switch** on physical `OK` / `SOS` side buttons to prevent accidental pocket bumps.
 - **Live Signal Radar Screen:**
   - 1-tap **`SIGNAL RADAR`** page showing nearby **BLE Total**, **Android/Samsung**, **Apple/iOS**, **Open / Total Wi-Fi APs**, **Best RSSI**, and a **Relay Coverage rating (`STRONG` / `FAIR` / `LOW`)**.
