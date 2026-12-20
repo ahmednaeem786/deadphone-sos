@@ -55,15 +55,16 @@ deadphone-sos/
    python cloud-watcher/watcher.py
    ```
 
-## Roadmap (Pending)
+## Roadmap (Prioritized Build Order)
 
-- **Oracle Always Free VPS Hosting** (1-minute 24/7 polling with zero GitHub Actions minute limits)
-- **Auto Fall / Impact SOS** (`QMI8658` 6-axis IMU @ `0x6B`) with 15s cancel countdown + motion-adaptive BLE interval
-- **Emergency Info / ICE Screen** (name, blood type, allergies, emergency contact + QR code)
-- **Wi-Fi Voice Memo SOS** (`ES7210` dual mic @ `0x40`) — email short `.wav` note over Wi-Fi
-- **USB MicroSD Card Reader Mode** (native USB-OTG Mass Storage)
-- **Periodic Open Wi-Fi Auto-Retry in `SOS` mode** (auto-sends direct email when walking into range)
-- **Apple Find My Dual-Network Slot** (already coded; flip `ENABLE_APPLE_BEACON 1` once `keys/account.json` is generated)
+1. **Idle / Stop Broadcasting Toggle + Periodic Open Wi-Fi Auto-Retry in `SOS`** — pause BLE from touchscreen without powering off, plus auto-retry open Wi-Fi every 2–3 min while in `SOS`
+2. **Emergency Info (ICE) Screen + PIN-Locked Dead-Phone Survival Card** — public emergency contact/QR screen + PIN-locked family numbers, addresses, & critical refs
+3. **Offline 2FA / TOTP Authenticator + USB Auto-Typer** — PIN-locked 6-digit TOTP codes + native USB-OTG keyboard auto-type
+4. **Auto Fall / Impact SOS (`QMI8658` 6-axis IMU @ `0x6B`)** — 15s cancel countdown on hard impact + motion-adaptive BLE interval
+5. **Pocket USB / BLE Macro & Media Controller** — native USB-OTG / BLE HID Stream Deck & Spotify controls
+6. **USB MicroSD Card Reader Mode + Pocket Offline Voice Notes (`ES7210` @ `0x40`)** — mount TF slot over USB-C + record `.wav` voice memos / Wi-Fi Voice Memo SOS
+7. **Oracle Always Free VPS Hosting** — 1-minute 24/7 polling with zero GitHub Actions minute limits
+8. **Apple Find My Dual-Network Slot** — already coded; flip `ENABLE_APPLE_BEACON 1` once `keys/account.json` is generated / upstream Anisette patches `-29003`
 
 ## Security Notice
 
