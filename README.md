@@ -57,6 +57,7 @@ deadphone-sos/
 
 ## Roadmap (Pending)
 
+- **Oracle Always Free VPS Hosting** (1-minute 24/7 polling with zero GitHub Actions minute limits)
 - **Auto Fall / Impact SOS** (`QMI8658` 6-axis IMU @ `0x6B`) with 15s cancel countdown + motion-adaptive BLE interval
 - **Emergency Info / ICE Screen** (name, blood type, allergies, emergency contact + QR code)
 - **Wi-Fi Voice Memo SOS** (`ES7210` dual mic @ `0x40`) — email short `.wav` note over Wi-Fi
