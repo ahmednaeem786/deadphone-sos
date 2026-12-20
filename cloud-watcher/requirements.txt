@@ -1,0 +1,4 @@
+cryptography
+findmy
+requests
+python-dotenv

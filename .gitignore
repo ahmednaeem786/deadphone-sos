@@ -1,4 +1,26 @@
+# Python
 .venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# Backups & firmware dumps (contain NVS / Wi-Fi / tokens)
 backups/
-keys/
 *.bin
+*.elf
+*.map
+
+# Secrets & keys (NEVER commit these!)
+keys/
+.env
+*.env
+*_keyfile
+*_devices.json
+*account*.json
+*anisette*
+state.json
+
+# IDE / OS
+.vscode/
+.DS_Store
+Thumbs.db
