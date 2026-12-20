@@ -76,12 +76,14 @@ static const uint8_t GOOGLE_MAC_OK[6]  = {0x01, 0x00, 0x00, 0xE2, 0xD1, 0xC2};
 static const uint8_t GOOGLE_MAC_SOS[6] = {0x02, 0x00, 0x00, 0xE2, 0xD1, 0xC2};
 
 // ---------------------------------------------------------------------------
-// Battery Helper (rough LiPo 3.3V-4.2V mapping)
+// Battery Helper (Waveshare 1.54" uses a 1:2 or 1:3 voltage divider on GPIO 1)
 // ---------------------------------------------------------------------------
 static int readBatteryPercent() {
-  uint32_t mv = analogReadMilliVolts(PIN_BAT_ADC) * 2;  // 1:1 divider
-  if (mv < 1000) return -1;  // USB-only / no reading
-  int pct = map(static_cast<int>(mv), 3300, 4180, 0, 100);
+  uint32_t rawMv = analogReadMilliVolts(PIN_BAT_ADC);
+  // 1:2 divider gives ~1200-1400mV; 1:1 divider gives ~1650-2100mV
+  uint32_t batMv = (rawMv < 1500) ? (rawMv * 3) : (rawMv * 2);
+  if (rawMv < 500) return -1;  // USB-only / floating
+  int pct = map(static_cast<int>(batMv), 3300, 4180, 0, 100);
   if (pct < 0) pct = 0;
   if (pct > 100) pct = 100;
   return pct;
@@ -249,9 +251,9 @@ static void startBleSlot(BeaconMode mode, NetworkSlot slot) {
   adv.setScanResponse(false);
   adv.setType(BLEAdvType::NonConnectable);
   if (mode == MODE_SOS) {
-    adv.setInterval(40, 60);
+    adv.setInterval(20, 30);    // BLE spec minimum for fastest passerby pickup!
   } else {
-    adv.setInterval(100, 200);
+    adv.setInterval(100, 200);  // Battery-friendly for OK
   }
   adv.setAdvertisementData(advData);
 
@@ -279,31 +281,11 @@ static bool smtpReadLine(WiFiClientSecure &cli, const char *expect) {
   return false;
 }
 
-static bool sendInstantWifiSos() {
-  Serial.println("[WIFI] Trying saved Wi-Fi networks for instant SOS...");
-  WiFi.mode(WIFI_STA);
-  bool connected = false;
-  for (size_t i = 0; i < sizeof(SAVED_WIFIS) / sizeof(SAVED_WIFIS[0]); i++) {
-    WiFi.begin(SAVED_WIFIS[i].ssid, SAVED_WIFIS[i].password);
-    unsigned long t = millis();
-    while (WiFi.status() != WL_CONNECTED && millis() - t < 4000) delay(100);
-    if (WiFi.status() == WL_CONNECTED) {
-      connected = true;
-      Serial.printf("[WIFI] Connected to %s\n", SAVED_WIFIS[i].ssid);
-      break;
-    }
-    WiFi.disconnect(true);
-  }
-  if (!connected) {
-    WiFi.mode(WIFI_OFF);
-    return false;
-  }
-
+static bool trySmtpOverCurrentWifi(const char *ssidLabel) {
   WiFiClientSecure cli;
   cli.setInsecure();
+  cli.setTimeout(4);
   if (!cli.connect(WIFI_SMTP_HOST, WIFI_SMTP_PORT)) {
-    WiFi.disconnect(true);
-    WiFi.mode(WIFI_OFF);
     return false;
   }
 
@@ -317,7 +299,7 @@ static bool sendInstantWifiSos() {
       while (valb >= 0) { out += tbl[(val >> valb) & 0x3F]; valb -= 6; }
     }
     if (valb > -6) out += tbl[((val << 8) >> (valb + 8)) & 0x3F];
-    while (out.size() % 4) out += '=';
+    while (out.length() % 4) out += '=';
     return out;
   };
 
@@ -342,15 +324,64 @@ static bool sendInstantWifiSos() {
   cli.printf("From: %s\r\nTo: %s\r\nSubject: SOS ALERT [DIRECT WIFI]\r\n\r\n"
              "INSTANT SOS triggered on Waveshare ESP32-S3!\r\n"
              "Wi-Fi SSID: %s\r\nRSSI: %d dBm\r\n"
-             "Falling back to dual Google+Apple BLE beacons now.\r\n.\r\n",
-             WIFI_SMTP_USER, WIFI_ALERT_TO, WiFi.SSID().c_str(), WiFi.RSSI());
+             "Battery: %d%%\r\n"
+             "Continuing Google Find Hub BLE beacon fallback now.\r\n.\r\n",
+             WIFI_SMTP_USER, WIFI_ALERT_TO, ssidLabel, WiFi.RSSI(), readBatteryPercent());
   ok = ok && smtpReadLine(cli, "250");
   cli.println("QUIT");
   cli.stop();
-
-  WiFi.disconnect(true);
-  WiFi.mode(WIFI_OFF);
   return ok;
+}
+
+static bool sendInstantWifiSos() {
+  Serial.println("[WIFI] Trying saved & open Wi-Fi for instant SOS...");
+  WiFi.mode(WIFI_STA);
+
+  // 1. Try any saved Wi-Fi networks first (per-network SMTP verify + fallback)
+  for (size_t i = 0; i < sizeof(SAVED_WIFIS) / sizeof(SAVED_WIFIS[0]); i++) {
+    WiFi.begin(SAVED_WIFIS[i].ssid, SAVED_WIFIS[i].password);
+    unsigned long t = millis();
+    while (WiFi.status() != WL_CONNECTED && millis() - t < 4000) delay(100);
+    if (WiFi.status() == WL_CONNECTED) {
+      Serial.printf("[WIFI] Connected saved '%s', sending SMTP...\n", SAVED_WIFIS[i].ssid);
+      bool sent = trySmtpOverCurrentWifi(SAVED_WIFIS[i].ssid);
+      WiFi.disconnect(true);
+      if (sent) { WiFi.mode(WIFI_OFF); return true; }
+      Serial.printf("[WIFI] '%s' had no usable SMTP, trying next...\n", SAVED_WIFIS[i].ssid);
+    } else {
+      WiFi.disconnect(true);
+    }
+  }
+
+  // 2. Scan and try up to 3 strongest OPEN public Wi-Fi networks
+  int n = WiFi.scanNetworks(/*async=*/false, /*show_hidden=*/false);
+  int tried = 0;
+  for (int i = 0; i < n && tried < 3; i++) {
+    if (WiFi.encryptionType(i) != WIFI_AUTH_OPEN) continue;
+    String ssid = WiFi.SSID(i);
+    if (ssid.isEmpty()) continue;
+    tried++;
+    Serial.printf("[WIFI] Trying open Wi-Fi '%s' (%ld dBm)...\n", ssid.c_str(), static_cast<long>(WiFi.RSSI(i)));
+    WiFi.begin(ssid.c_str());
+    unsigned long t = millis();
+    while (WiFi.status() != WL_CONNECTED && millis() - t < 4000) delay(100);
+    if (WiFi.status() == WL_CONNECTED) {
+      bool sent = trySmtpOverCurrentWifi(ssid.c_str());
+      WiFi.disconnect(true);
+      if (sent) {
+        WiFi.scanDelete();
+        WiFi.mode(WIFI_OFF);
+        return true;
+      }
+      Serial.printf("[WIFI] Open '%s' blocked SMTP / captive portal, trying next...\n", ssid.c_str());
+    } else {
+      WiFi.disconnect(true);
+    }
+  }
+
+  WiFi.scanDelete();
+  WiFi.mode(WIFI_OFF);
+  return false;
 }
 #endif
 
@@ -361,12 +392,7 @@ static void logEvent(const char *msg) {
   Serial.println(msg);
   File f = LittleFS.open("/events.log", FILE_APPEND);
   if (f) {
-    int pct = -1;
-    uint32_t mv = analogReadMilliVolts(PIN_BAT_ADC) * 2;
-    if (mv >= 1000) {
-      pct = constrain(map(static_cast<int>(mv), 3300, 4180, 0, 100), 0, 100);
-    }
-    f.printf("[%lus][BAT=%d%%] %s\n", millis() / 1000, pct, msg);
+    f.printf("[%lus][BAT=%d%%] %s\n", millis() / 1000, readBatteryPercent(), msg);
     f.close();
   }
 }
@@ -401,7 +427,7 @@ static void setMode(BeaconMode newMode, bool tryWifiOnSos = true) {
   drawUi();
 #endif
 
-  logEvent(newMode == MODE_SOS ? "[MODE] SOS ON (40-60ms Google BLE)" : "[MODE] OK MODE (100-200ms Google BLE)");
+  logEvent(newMode == MODE_SOS ? "[MODE] SOS ON (20-30ms Google BLE)" : "[MODE] OK MODE (100-200ms Google BLE)");
   startBleSlot(currentMode, currentSlot);
 }
 
@@ -450,7 +476,7 @@ void setup() {
 void loop() {
   static unsigned long pwrPressStart = 0;
 
-  // Serial commands: 'L' = dump event log, 'C' = clear event log
+  // Serial commands: 'L' = dump event log, 'C' = clear, 'B' = print raw battery ADC
   if (Serial.available()) {
     char cmd = static_cast<char>(Serial.read());
     if (cmd == 'L' || cmd == 'l') {
@@ -458,6 +484,10 @@ void loop() {
     } else if (cmd == 'C' || cmd == 'c') {
       LittleFS.remove("/events.log");
       Serial.println("[LOG] Cleared.");
+    } else if (cmd == 'B' || cmd == 'b') {
+      uint32_t rawMv = analogReadMilliVolts(PIN_BAT_ADC);
+      Serial.printf("[BAT] raw_gpio1_mv=%lu pct=%d%%\n",
+                    static_cast<unsigned long>(rawMv), readBatteryPercent());
     }
   }
 
@@ -511,23 +541,32 @@ void loop() {
     }
   }
 
-  // 5. Physical Side Buttons
+  // 5. Physical Side Buttons (require 600ms hold to prevent accidental pocket bumps!)
+  static unsigned long okHoldStart = 0;
+  static unsigned long sosHoldStart = 0;
+
   if (digitalRead(PIN_KEY_OK) == LOW) {
-    delay(40);
-    if (digitalRead(PIN_KEY_OK) == LOW) {
-      Serial.println("[BTN] OK");
+    if (okHoldStart == 0) okHoldStart = millis();
+    else if (millis() - okHoldStart >= 600) {
+      Serial.println("[BTN] OK (held 600ms)");
       setMode(MODE_OK, false);
       while (digitalRead(PIN_KEY_OK) == LOW) delay(20);
+      okHoldStart = 0;
     }
+  } else {
+    okHoldStart = 0;
   }
 
   if (digitalRead(PIN_KEY_SOS) == LOW) {
-    delay(40);
-    if (digitalRead(PIN_KEY_SOS) == LOW) {
-      Serial.println("[BTN] SOS");
+    if (sosHoldStart == 0) sosHoldStart = millis();
+    else if (millis() - sosHoldStart >= 600) {
+      Serial.println("[BTN] SOS (held 600ms)");
       setMode(MODE_SOS, true);
       while (digitalRead(PIN_KEY_SOS) == LOW) delay(20);
+      sosHoldStart = 0;
     }
+  } else {
+    sosHoldStart = 0;
   }
 
   if (digitalRead(PIN_KEY_PWR) == LOW) {
