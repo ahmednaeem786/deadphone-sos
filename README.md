@@ -30,7 +30,7 @@ When your phone dies or has no service, turn on the box, tap **`OK`** or **`SOS`
 ## Implemented Features
 
 - **Google Find Hub (FMDN) BLE Beacon (`100%` airtime):**
-  - Distinct spec-compliant static random BLE MACs for **`OK`** (`C2:D1:E2:00:00:01`, `100–200ms`) and **`SOS`** (`C2:D1:E2:00:00:02`, `20–30ms` max TX `+9 dBm`) so Android never caches `OK` over `SOS`.
+  - Distinct spec-compliant static random BLE MACs and dynamic TX power for **`OK`** (`C2:D1:E2:00:00:01`, `100–200ms`, `+9 dBm`) and **`SOS`** (`C2:D1:E2:00:00:02`, `20–30ms`, max ESP32-S3 TX **`+20 dBm` / 100 mW**) so Android never caches `OK` over `SOS` and `SOS` reaches ~3× farther.
   - Field-tested with **1–2.5 min** end-to-end crowdsourced `SOS` email delivery.
 - **Instant Saved + Open Public Wi-Fi SMTP Fallback:**
   - When **`SOS`** is triggered, checks any saved Wi-Fi networks in gitignored `keys/wifi_secrets.h` and up to 3 strongest open public Wi-Fis, verifying real SMTP delivery per network before falling back to BLE.

@@ -419,6 +419,12 @@ static void startBleSlot(BeaconMode mode, NetworkSlot slot) {
   BTAddress customAddr(macLsb, BTAddress::Type::Random);
   BLE.setOwnAddress(customAddr);
 
+  esp_power_level_t targetPwr = (mode == MODE_SOS) ? ESP_PWR_LVL_P20 : ESP_PWR_LVL_P9;
+  esp_err_t pwrErr = esp_ble_tx_power_set(ESP_BLE_PWR_TYPE_ADV, targetPwr);
+  esp_ble_tx_power_set(ESP_BLE_PWR_TYPE_DEFAULT, targetPwr);
+  esp_power_level_t actualPwr = esp_ble_tx_power_get(ESP_BLE_PWR_TYPE_ADV);
+  int actualDbm = (actualPwr == ESP_PWR_LVL_P20) ? 20 : (-24 + static_cast<int>(actualPwr) * 3);
+
   adv.reset();
   adv.setScanResponse(false);
   adv.setType(BLEAdvType::NonConnectable);
@@ -430,11 +436,11 @@ static void startBleSlot(BeaconMode mode, NetworkSlot slot) {
   adv.setAdvertisementData(advData);
 
   BTStatus st = adv.start(0);
-  Serial.printf("[BLE] Mode=%s | Slot=%s | MAC=%02X:%02X:%02X:%02X:%02X:%02X | st=%d\n",
+  Serial.printf("[BLE] Mode=%s | Slot=%s | MAC=%02X:%02X:%02X:%02X:%02X:%02X | txPwr=%+ddBm (err=%d) | st=%d\n",
                 mode == MODE_SOS ? "SOS" : "OK",
                 slot == SLOT_GOOGLE ? "GOOGLE" : "APPLE",
                 macLsb[5], macLsb[4], macLsb[3], macLsb[2], macLsb[1], macLsb[0],
-                static_cast<int>(st));
+                actualDbm, static_cast<int>(pwrErr), static_cast<int>(st));
 }
 
 // ---------------------------------------------------------------------------
@@ -658,7 +664,7 @@ static void setMode(BeaconMode newMode, bool tryWifiOnSos = true) {
   drawUi();
 #endif
 
-  logEvent(newMode == MODE_SOS ? "[MODE] SOS ON (20-30ms Google BLE)" : "[MODE] OK MODE (100-200ms Google BLE)");
+  logEvent(newMode == MODE_SOS ? "[MODE] SOS ON (20-30ms +20dBm Google BLE)" : "[MODE] OK MODE (100-200ms +9dBm Google BLE)");
   startBleSlot(currentMode, currentSlot);
 }
 
