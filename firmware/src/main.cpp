@@ -1,5 +1,6 @@
 #include <Arduino.h>
 #include <BLE.h>
+#include <Preferences.h>
 #include <SPI.h>
 #include <Wire.h>
 #include <WiFi.h>
@@ -64,7 +65,7 @@ static constexpr uint16_t C_BTN_NAV  = 0x2965;
 
 enum BeaconMode : uint8_t { MODE_OK = 0, MODE_SOS = 1 };
 enum NetworkSlot : uint8_t { SLOT_GOOGLE = 0, SLOT_APPLE = 1 };
-enum UiPage : uint8_t { PAGE_BEACON = 0, PAGE_RADAR = 1 };
+enum UiPage : uint8_t { PAGE_BEACON = 0, PAGE_RADAR = 1, PAGE_SETTINGS = 2 };
 
 static BeaconMode  currentMode = MODE_OK;
 static NetworkSlot currentSlot = SLOT_GOOGLE;
@@ -73,9 +74,13 @@ static bool        screenOn    = true;
 static unsigned long lastUiTouch = 0;
 static unsigned long lastSlotSwitch = 0;
 static unsigned long lastBatDraw = 0;
-static const unsigned long SCREEN_TIMEOUT_MS = 8000;
 static const unsigned long RADAR_TIMEOUT_MS  = 25000;
 static const unsigned long SLOT_DURATION_MS  = 5000;
+
+// Persistent user settings (saved in NVS via Preferences)
+static Preferences prefs;
+static uint8_t lcdBrightnessPct = 35;        // Default 35% (comfortable at night!)
+static unsigned long screenTimeoutMs = 8000; // 5s / 8s / 15s
 
 struct RadarStats {
   int bleTotal   = 0;
@@ -130,11 +135,21 @@ static bool readTouch(int16_t &x, int16_t &y) {
 }
 
 // ---------------------------------------------------------------------------
-// Display UI
+// Display UI & PWM Backlight
 // ---------------------------------------------------------------------------
+static void applyBacklight(bool on) {
+  if (!on) {
+    analogWrite(PIN_LCD_BL, 0);
+  } else {
+    uint8_t pwm = static_cast<uint8_t>(map(lcdBrightnessPct, 0, 100, 0, 255));
+    if (pwm < 15) pwm = 15;
+    analogWrite(PIN_LCD_BL, pwm);
+  }
+}
+
 static void setScreen(bool on) {
   screenOn = on;
-  digitalWrite(PIN_LCD_BL, on ? HIGH : LOW);
+  applyBacklight(on);
   if (on) lastUiTouch = millis();
 }
 
@@ -207,13 +222,19 @@ static void drawUi(const char *toast = nullptr) {
   tft.setCursor(148, 148);
   tft.print("SOS");
 
-  // Bottom Navigation Button: Live Signal Radar
-  tft.fillRoundRect(12, 198, 216, 34, 10, C_BTN_NAV);
-  tft.drawRoundRect(12, 198, 216, 34, 10, C_CYAN);
+  // Bottom Navigation Bar: RADAR (left) | SETUP (right)
+  tft.fillRoundRect(12, 198, 104, 34, 10, C_BTN_NAV);
+  tft.drawRoundRect(12, 198, 104, 34, 10, C_CYAN);
   tft.setTextColor(C_CYAN);
   tft.setTextSize(2);
-  tft.setCursor(40, 208);
-  tft.print("SIGNAL RADAR");
+  tft.setCursor(34, 208);
+  tft.print("RADAR");
+
+  tft.fillRoundRect(124, 198, 104, 34, 10, C_BTN_NAV);
+  tft.drawRoundRect(124, 198, 104, 34, 10, C_GRAY);
+  tft.setTextColor(C_WHITE);
+  tft.setCursor(146, 208);
+  tft.print("SETUP");
 
   if (toast) {
     tft.fillRect(0, 114, 240, 11, C_BG);
@@ -222,6 +243,53 @@ static void drawUi(const char *toast = nullptr) {
     tft.setCursor(18, 115);
     tft.print(toast);
   }
+}
+
+static void drawSettingsPage() {
+  tft.fillScreen(C_BG);
+  drawStatusHeader();
+
+  tft.setTextSize(2);
+  tft.setTextColor(C_CYAN);
+  tft.setCursor(68, 40);
+  tft.print("SETTINGS");
+
+  // Brightness bar + controls (y = 70..124)
+  tft.setTextColor(C_WHITE);
+  tft.setCursor(16, 68);
+  tft.printf("Bright: %d%%", lcdBrightnessPct);
+
+  // Progress bar
+  tft.drawRoundRect(16, 90, 208, 14, 4, C_GRAY);
+  int fillW = map(lcdBrightnessPct, 0, 100, 0, 204);
+  tft.fillRoundRect(18, 92, fillW, 10, 3, C_YELLOW);
+
+  // [-] and [+] buttons (y = 110..146)
+  tft.fillRoundRect(16, 110, 96, 36, 8, C_BTN_NAV);
+  tft.drawRoundRect(16, 110, 96, 36, 8, C_WHITE);
+  tft.setTextSize(3);
+  tft.setCursor(55, 117);
+  tft.print("-");
+
+  tft.fillRoundRect(128, 110, 96, 36, 8, C_BTN_NAV);
+  tft.drawRoundRect(128, 110, 96, 36, 8, C_WHITE);
+  tft.setCursor(167, 117);
+  tft.print("+");
+
+  // Screen Timeout cycle button (y = 154..186)
+  tft.fillRoundRect(16, 154, 208, 32, 8, C_BTN_NAV);
+  tft.drawRoundRect(16, 154, 208, 32, 8, C_CYAN);
+  tft.setTextSize(2);
+  tft.setTextColor(C_CYAN);
+  tft.setCursor(30, 163);
+  tft.printf("Auto-Off: %lus", screenTimeoutMs / 1000);
+
+  // BACK button (y = 194..232)
+  tft.fillRoundRect(16, 194, 208, 36, 10, C_BTN_NAV);
+  tft.drawRoundRect(16, 194, 208, 36, 10, C_WHITE);
+  tft.setTextColor(C_WHITE);
+  tft.setCursor(96, 204);
+  tft.print("BACK");
 }
 
 static void drawRadarPage(bool scanning) {
@@ -601,8 +669,13 @@ void setup() {
   pinMode(PIN_BAT_EN, OUTPUT);
   digitalWrite(PIN_BAT_EN, HIGH);
 
+  // Load saved brightness & screen timeout from NVS
+  prefs.begin("deadphone", false);
+  lcdBrightnessPct = prefs.getUChar("bright", 35);
+  screenTimeoutMs  = prefs.getULong("timeout", 8000);
+
   pinMode(PIN_LCD_BL, OUTPUT);
-  digitalWrite(PIN_LCD_BL, HIGH);
+  applyBacklight(true);
 
   pinMode(PIN_KEY_OK, INPUT_PULLUP);
   pinMode(PIN_KEY_SOS, INPUT_PULLUP);
@@ -699,8 +772,8 @@ void loop() {
     drawStatusHeader();
   }
 
-  // 3. Auto-dim screen to save battery (longer timeout on Radar page)
-  unsigned long timeout = (currentPage == PAGE_RADAR) ? RADAR_TIMEOUT_MS : SCREEN_TIMEOUT_MS;
+  // 3. Auto-dim screen to save battery (longer timeout on Radar/Settings pages)
+  unsigned long timeout = (currentPage == PAGE_BEACON) ? screenTimeoutMs : RADAR_TIMEOUT_MS;
   if (screenOn && (millis() - lastUiTouch >= timeout)) {
     currentPage = PAGE_BEACON;
     setScreen(false);
@@ -722,8 +795,14 @@ void loop() {
         }
         delay(300);
       } else if (ty > 192) {
-        Serial.println("[TOUCH] SIGNAL RADAR");
-        runSignalRadar();
+        if (tx < 120) {
+          Serial.println("[TOUCH] SIGNAL RADAR");
+          runSignalRadar();
+        } else {
+          Serial.println("[TOUCH] SETTINGS");
+          currentPage = PAGE_SETTINGS;
+          drawSettingsPage();
+        }
         delay(300);
       }
     } else if (currentPage == PAGE_RADAR) {
@@ -738,6 +817,30 @@ void loop() {
           drawUi();
         }
         delay(300);
+      }
+    } else if (currentPage == PAGE_SETTINGS) {
+      lastUiTouch = millis();
+      if (ty >= 106 && ty <= 150) {
+        if (tx < 120) {
+          lcdBrightnessPct = (lcdBrightnessPct > 15) ? (lcdBrightnessPct - 15) : 10;
+        } else {
+          lcdBrightnessPct = (lcdBrightnessPct < 85) ? (lcdBrightnessPct + 15) : 100;
+        }
+        prefs.putUChar("bright", lcdBrightnessPct);
+        applyBacklight(true);
+        drawSettingsPage();
+        delay(220);
+      } else if (ty >= 152 && ty <= 188) {
+        if (screenTimeoutMs == 5000) screenTimeoutMs = 8000;
+        else if (screenTimeoutMs == 8000) screenTimeoutMs = 15000;
+        else screenTimeoutMs = 5000;
+        prefs.putULong("timeout", screenTimeoutMs);
+        drawSettingsPage();
+        delay(260);
+      } else if (ty > 190) {
+        currentPage = PAGE_BEACON;
+        drawUi();
+        delay(260);
       }
     }
   }
@@ -781,7 +884,7 @@ void loop() {
       tft.setCursor(45, 110);
       tft.print("POWERING OFF");
       delay(600);
-      digitalWrite(PIN_LCD_BL, LOW);
+      applyBacklight(false);
       digitalWrite(PIN_BAT_EN, LOW);
       delay(400);
       esp_deep_sleep_start();

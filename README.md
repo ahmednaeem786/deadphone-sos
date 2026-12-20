@@ -35,7 +35,7 @@ When your phone dies or has no service, turn on the box, tap **`OK`** or **`SOS`
 - **Instant Saved + Open Public Wi-Fi SMTP Fallback:**
   - When **`SOS`** is triggered, checks any saved Wi-Fi networks in gitignored `keys/wifi_secrets.h` and up to 3 strongest open public Wi-Fis, verifying real SMTP delivery per network before falling back to BLE.
 - **1.54" 240×240 Color Touch UI (`ST7789` + `CST816`):**
-  - Big green **`OK`** and red **`SOS`** touch buttons, live active mode banner, calibrated **Battery %** header (`1:2` divider on `GPIO 1`), and **8s auto-dim** backlight (**Power-button-only wake** so keys/pocket fabric never trigger accidental touches).
+  - Big green **`OK`** and red **`SOS`** touch buttons, live active mode banner, calibrated **Battery %** header (`1:2` divider on `GPIO 1`), **PWM Brightness + Auto-Off Settings page (`SETUP`)** persisted in NVS (defaults to comfortable 35%), and **Power-button-only wake** so keys/pocket fabric never trigger accidental touches.
   - **600ms hold-to-switch** on physical `OK` / `SOS` side buttons to prevent accidental pocket bumps.
 - **Live Signal Radar Screen:**
   - 1-tap **`SIGNAL RADAR`** page showing nearby **BLE Total**, **Android/Samsung**, **Apple/iOS**, **Open / Total Wi-Fi APs**, **Best RSSI**, and a **Relay Coverage rating (`STRONG` / `FAIR` / `LOW`)**.
@@ -136,13 +136,14 @@ Add 4 repository secrets under **Settings → Secrets and variables → Actions*
 ## Roadmap (Prioritized Build Order)
 
 1. **Idle / Stop Broadcasting Toggle + Slide-to-Unlock + Periodic Open Wi-Fi Auto-Retry in `SOS`** — pause BLE from touchscreen without powering off, add a smooth slide-to-unlock lock screen, plus auto-retry open Wi-Fi every 2–3 min while in `SOS`
-2. **Emergency Info (ICE) Screen + PIN-Locked Dead-Phone Survival Card** — public emergency contact/QR screen + PIN-locked family numbers, addresses, & critical refs
-3. **Offline 2FA / TOTP Authenticator + USB Auto-Typer** — PIN-locked 6-digit TOTP codes + native USB-OTG keyboard auto-type
-4. **Auto Fall / Impact SOS (`QMI8658` 6-axis IMU @ `0x6B`)** — 15s cancel countdown on hard impact + motion-adaptive BLE interval
-5. **Pocket USB / BLE Macro & Media Controller** — native USB-OTG / BLE HID Stream Deck & Spotify controls
-6. **USB MicroSD Card Reader Mode + Pocket Offline Voice Notes (`ES7210` @ `0x40`)** — mount TF slot over USB-C + record `.wav` voice memos / Wi-Fi Voice Memo SOS
-7. **Oracle Always Free VPS Hosting** — 1-minute 24/7 polling with zero GitHub Actions minute limits
-8. **Apple Find My Dual-Network Slot** — already coded; flip `ENABLE_APPLE_BEACON 1` once `keys/account.json` is generated / upstream Anisette patches `-29003`
+2. **Lost Keychain Tracker Mode + Native Android Find Hub App (`esptag` Fast Pair port)** — ultra-low-power multi-day tracking mode + optional native Fast Pair so the white box appears directly inside Google's official Android Find Hub app with "Play Sound"
+3. **Emergency Info (ICE) Screen + PIN-Locked Dead-Phone Survival Card** — public emergency contact/QR screen + PIN-locked family numbers, addresses, & critical refs
+4. **Offline 2FA / TOTP Authenticator + USB Auto-Typer** — PIN-locked 6-digit TOTP codes + native USB-OTG keyboard auto-type
+5. **Auto Fall / Impact SOS (`QMI8658` 6-axis IMU @ `0x6B`)** — 15s cancel countdown on hard impact + motion-adaptive BLE interval
+6. **Pocket USB / BLE Macro & Media Controller** — native USB-OTG / BLE HID Stream Deck & Spotify controls
+7. **USB MicroSD Card Reader Mode + Pocket Offline Voice Notes (`ES7210` @ `0x40`)** — mount TF slot over USB-C + record `.wav` voice memos / Wi-Fi Voice Memo SOS
+8. **Oracle Always Free VPS Hosting** — 1-minute 24/7 polling with zero GitHub Actions minute limits
+9. **Apple Find My Dual-Network Slot** — already coded; flip `ENABLE_APPLE_BEACON 1` once `keys/account.json` is generated / upstream Anisette patches `-29003`
 
 ---
 
