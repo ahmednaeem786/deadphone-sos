@@ -29,6 +29,7 @@ from email.message import EmailMessage
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+import requests
 from dotenv import load_dotenv
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -106,18 +107,34 @@ def save_state(state: dict) -> None:
 
 
 def send_email(subject: str, body: str) -> None:
+    recipients_raw = os.getenv("ALERT_RECIPIENTS", "").strip()
+    if not recipients_raw:
+        raise RuntimeError("Missing ALERT_RECIPIENTS in environment")
+    recipients = [r.strip() for r in recipients_raw.split(",") if r.strip()]
+
+    # HTTPS Webhook relay (e.g. Google Apps Script) — bypasses Render Free Tier SMTP port block
+    webhook_url = os.getenv("EMAIL_WEBHOOK_URL", "").strip()
+    if webhook_url:
+        payload = {
+            "secret": os.getenv("EMAIL_WEBHOOK_SECRET", "").strip(),
+            "to": ", ".join(recipients),
+            "subject": subject,
+            "body": body,
+        }
+        resp = requests.post(webhook_url, json=payload, timeout=20)
+        resp.raise_for_status()
+        print(f"[EMAIL/HTTPS] Sent '{subject}' to {', '.join(recipients)} (HTTP {resp.status_code})")
+        return
+
     host = os.getenv("SMTP_HOST", "smtp.gmail.com")
     port = int(os.getenv("SMTP_PORT", "465"))
     user = os.getenv("SMTP_USER", "").strip()
     password = os.getenv("SMTP_APP_PASSWORD", "").replace(" ", "").strip()
-    recipients_raw = os.getenv("ALERT_RECIPIENTS", "").strip()
 
-    if not user or not password or not recipients_raw:
+    if not user or not password:
         raise RuntimeError(
-            "Missing SMTP_USER, SMTP_APP_PASSWORD, or ALERT_RECIPIENTS in .env"
+            "Missing SMTP_USER / SMTP_APP_PASSWORD (or set EMAIL_WEBHOOK_URL for HTTPS relay)"
         )
-
-    recipients = [r.strip() for r in recipients_raw.split(",") if r.strip()]
 
     msg = EmailMessage()
     msg["From"] = user

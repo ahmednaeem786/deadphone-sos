@@ -130,8 +130,8 @@ pio run -d firmware -t upload --upload-port COM8
 1. Create a **New → Web Service** on [render.com](https://render.com), connect this GitHub repo (`main`), pick **Docker** runtime + **Free** instance type (**Singapore** region).
 2. Add Environment Variables:
    - `GOOGLE_SECRETS_JSON` — contents of `vendor/GoogleFindMyTools/Auth/secrets.json`
-   - `SMTP_USER` — sender Gmail address
-   - `SMTP_APP_PASSWORD` — 16-character Google App Password
+   - `EMAIL_WEBHOOK_URL` — Google Apps Script Web App URL (HTTPS port 443; Render Free Tier blocks outbound SMTP ports 25/465/587)
+   - `EMAIL_WEBHOOK_SECRET` — shared secret token checked by the Apps Script
    - `ALERT_RECIPIENTS` — comma-separated family email addresses
    - `POLL_INTERVAL_SECONDS` — `60`
 3. Deploy, then add a free 10-minute ping to `https://<your-service>.onrender.com/health` on [cron-job.org](https://cron-job.org) so Render never sleeps.
