@@ -1,144 +1,522 @@
 #include <Arduino.h>
 #include <BLE.h>
+#include <SPI.h>
+#include <Wire.h>
+#include <WiFi.h>
+#include <WiFiClientSecure.h>
+#include <Adafruit_GFX.h>
+#include <Adafruit_ST7789.h>
 #include <esp_bt.h>
 #include <esp_sleep.h>
 
-// Auto-generated local keys (gitignored in keys/google_eids.h)
+// Set to 1 once Apple Find My login (keys/account.json) is active
+#define ENABLE_APPLE_BEACON 0
+
+// Local gitignored keys
 #include "google_eids.h"
+#include "firmware_keys.h"
+
+// Optional instant Wi-Fi SOS (copy firmware/wifi_secrets.example.h -> keys/wifi_secrets.h)
+#if __has_include("wifi_secrets.h")
+  #include "wifi_secrets.h"
+  #define HAS_WIFI_SECRETS 1
+#else
+  #define HAS_WIFI_SECRETS 0
+#endif
 
 // ---------------------------------------------------------------------------
 // Waveshare ESP32-S3-Touch-LCD-1.54 Pinout
 // ---------------------------------------------------------------------------
-static constexpr int PIN_BAT_ADC  = 1;   // Battery voltage divider ADC
-static constexpr int PIN_BAT_EN   = 2;   // Hold HIGH to keep battery power ON
-static constexpr int PIN_KEY_OK   = 0;   // KEY_MINUS / BOOT -> OK mode
-static constexpr int PIN_KEY_SOS  = 4;   // KEY_PLUS         -> SOS mode
-static constexpr int PIN_KEY_PWR  = 5;   // KEY_PWR          -> Hold 3s power off
-static constexpr int PIN_LCD_BL   = 46;  // LCD Backlight (status blinker)
+static constexpr int PIN_BAT_ADC   = 1;
+static constexpr int PIN_BAT_EN    = 2;
+static constexpr int PIN_KEY_OK    = 0;   // KEY_MINUS / BOOT
+static constexpr int PIN_KEY_SOS   = 4;   // KEY_PLUS
+static constexpr int PIN_KEY_PWR   = 5;   // KEY_PWR
 
-enum BeaconMode : uint8_t {
-  MODE_OK  = 0,
-  MODE_SOS = 1,
-};
+static constexpr int PIN_LCD_SCLK  = 38;
+static constexpr int PIN_LCD_MOSI  = 39;
+static constexpr int PIN_LCD_RST   = 40;
+static constexpr int PIN_LCD_DC    = 45;
+static constexpr int PIN_LCD_CS    = 21;
+static constexpr int PIN_LCD_BL    = 46;
 
-static BeaconMode currentMode = MODE_OK;
-static bool isAdvertising = false;
+static constexpr int PIN_TP_SDA    = 41;
+static constexpr int PIN_TP_SCL    = 42;
+static constexpr uint8_t CST816_ADDR = 0x15;
 
-static void blinkBacklight(uint8_t count, uint16_t onMs, uint16_t offMs) {
-  for (uint8_t i = 0; i < count; i++) {
-    digitalWrite(PIN_LCD_BL, HIGH);
-    delay(onMs);
-    digitalWrite(PIN_LCD_BL, LOW);
-    if (i + 1 < count) delay(offMs);
+// Colors (RGB565)
+static constexpr uint16_t C_BG       = 0x0841;  // Dark charcoal
+static constexpr uint16_t C_HEADER   = 0x18E3;
+static constexpr uint16_t C_OK       = 0x1D66;  // Bright green
+static constexpr uint16_t C_OK_DARK  = 0x0B23;
+static constexpr uint16_t C_SOS      = 0xE8E4;  // Bright red
+static constexpr uint16_t C_SOS_DARK = 0x5800;
+static constexpr uint16_t C_WHITE    = 0xFFFF;
+static constexpr uint16_t C_GRAY     = 0x8C71;
+static constexpr uint16_t C_GOOGLE   = 0x4C7F;  // Blue
+static constexpr uint16_t C_APPLE    = 0xD6BA;  // Silver
+
+enum BeaconMode : uint8_t { MODE_OK = 0, MODE_SOS = 1 };
+enum NetworkSlot : uint8_t { SLOT_GOOGLE = 0, SLOT_APPLE = 1 };
+
+static BeaconMode  currentMode = MODE_OK;
+static NetworkSlot currentSlot = SLOT_GOOGLE;
+static bool        screenOn    = true;
+static unsigned long lastUiTouch = 0;
+static unsigned long lastSlotSwitch = 0;
+static unsigned long lastBatDraw = 0;
+static const unsigned long SCREEN_TIMEOUT_MS = 8000;
+static const unsigned long SLOT_DURATION_MS  = 5000;
+
+static SPIClass spiLcd(FSPI);
+static Adafruit_ST7789 tft(&spiLcd, PIN_LCD_CS, PIN_LCD_DC, PIN_LCD_RST);
+
+// Distinct LSB-first static random MACs for Google Find Hub
+static const uint8_t GOOGLE_MAC_OK[6]  = {0x01, 0x00, 0x00, 0xE2, 0xD1, 0xC2};
+static const uint8_t GOOGLE_MAC_SOS[6] = {0x02, 0x00, 0x00, 0xE2, 0xD1, 0xC2};
+
+// ---------------------------------------------------------------------------
+// Battery Helper (rough LiPo 3.3V-4.2V mapping)
+// ---------------------------------------------------------------------------
+static int readBatteryPercent() {
+  uint32_t mv = analogReadMilliVolts(PIN_BAT_ADC) * 2;  // 1:1 divider
+  if (mv < 1000) return -1;  // USB-only / no reading
+  int pct = map(static_cast<int>(mv), 3300, 4180, 0, 100);
+  if (pct < 0) pct = 0;
+  if (pct > 100) pct = 100;
+  return pct;
+}
+
+// ---------------------------------------------------------------------------
+// CST816 Touch Helper (I2C polling, zero extra libraries)
+// ---------------------------------------------------------------------------
+static bool readTouch(int16_t &x, int16_t &y) {
+  Wire.beginTransmission(CST816_ADDR);
+  Wire.write(0x02);  // Finger count register
+  if (Wire.endTransmission(false) != 0) return false;
+  if (Wire.requestFrom(CST816_ADDR, static_cast<uint8_t>(5)) != 5) return false;
+
+  uint8_t fingers = Wire.read();
+  uint8_t xh = Wire.read();
+  uint8_t xl = Wire.read();
+  uint8_t yh = Wire.read();
+  uint8_t yl = Wire.read();
+
+  if (fingers == 0 || fingers > 2) return false;
+  x = ((xh & 0x0F) << 8) | xl;
+  y = ((yh & 0x0F) << 8) | yl;
+  return true;
+}
+
+// ---------------------------------------------------------------------------
+// Display UI
+// ---------------------------------------------------------------------------
+static void setScreen(bool on) {
+  screenOn = on;
+  digitalWrite(PIN_LCD_BL, on ? HIGH : LOW);
+  if (on) lastUiTouch = millis();
+}
+
+static void drawStatusHeader() {
+  tft.fillRect(0, 0, 240, 32, C_HEADER);
+  tft.setTextSize(2);
+  tft.setTextColor(C_WHITE);
+  tft.setCursor(10, 9);
+  tft.print("deadphone");
+
+  int pct = readBatteryPercent();
+  tft.setTextSize(1);
+  tft.setCursor(178, 12);
+  if (pct >= 0) {
+    tft.setTextColor(pct <= 20 ? C_SOS : C_OK);
+    tft.printf("BAT %d%%", pct);
+  } else {
+    tft.setTextColor(C_GRAY);
+    tft.print("USB PWR");
   }
 }
 
-// Distinct static random BLE MACs (LSB-first for BTAddress -> OTA C2:D1:E2:00:00:01 / 02)
-// MSB byte 0xC2 has top bits 11xxxxxx per BLE Core Spec so Android always accepts them!
-static const uint8_t MAC_OK[6]  = {0x01, 0x00, 0x00, 0xE2, 0xD1, 0xC2};
-static const uint8_t MAC_SOS[6] = {0x02, 0x00, 0x00, 0xE2, 0xD1, 0xC2};
+static void drawNetworkBadge() {
+  tft.fillRect(0, 96, 240, 24, C_BG);
+  tft.setTextSize(2);
+#if ENABLE_APPLE_BEACON
+  if (currentSlot == SLOT_GOOGLE) {
+    tft.setTextColor(C_GOOGLE);
+    tft.setCursor(28, 99);
+    tft.print("NET: GOOGLE BLE");
+  } else {
+    tft.setTextColor(C_APPLE);
+    tft.setCursor(34, 99);
+    tft.print("NET: APPLE BLE");
+  }
+#else
+  tft.setTextColor(C_GOOGLE);
+  tft.setCursor(18, 99);
+  tft.print("NET: GOOGLE 100%");
+#endif
+}
 
-// Broadcast the exact 29-byte Google Find My Device Network (FMDN) BLE packet
-static void startGoogleFmdnBeacon(BeaconMode mode) {
-  const uint8_t *eid = (mode == MODE_SOS) ? GOOGLE_SOS_EID : GOOGLE_OK_EID;
-  const uint8_t *mac = (mode == MODE_SOS) ? MAC_SOS : MAC_OK;
+static void drawUi(const char *toast = nullptr) {
+  tft.fillScreen(C_BG);
+  drawStatusHeader();
 
-  // Service data for UUID 0xFEAA:
-  //   [0]     = 0x41 (FMDN frame type)
-  //   [1..20] = 20-byte Ephemeral Identifier (EID)
-  //   [21]    = 0x00 (Hashed flags)
-  uint8_t svcData[22];
-  svcData[0] = 0x41;
-  memcpy(&svcData[1], eid, 20);
-  svcData[21] = 0x00;
+  // Active Mode Banner
+  uint16_t modeColor = (currentMode == MODE_SOS) ? C_SOS : C_OK;
+  tft.fillRoundRect(16, 42, 208, 46, 10, modeColor);
+  tft.setTextColor(C_WHITE);
+  tft.setTextSize(3);
+  if (currentMode == MODE_SOS) {
+    tft.setCursor(62, 54);
+    tft.print("SOS ON");
+  } else {
+    tft.setCursor(52, 54);
+    tft.print("OK MODE");
+  }
 
-  BLEAdvertisementData advData;
-  advData.setFlags(BLEAdvFlag::GeneralDisc | BLEAdvFlag::BrEdrNotSupported);
-  advData.setServiceData(BLEUUID(static_cast<uint16_t>(0xFEAA)), svcData, sizeof(svcData));
+  drawNetworkBadge();
 
+  // Big Touch Buttons (Bottom half: y = 132..226)
+  tft.fillRoundRect(12, 132, 104, 94, 14, currentMode == MODE_OK ? C_OK : C_OK_DARK);
+  tft.fillRoundRect(124, 132, 104, 94, 14, currentMode == MODE_SOS ? C_SOS : C_SOS_DARK);
+
+  tft.setTextColor(C_WHITE);
+  tft.setTextSize(3);
+  tft.setCursor(44, 168);
+  tft.print("OK");
+  tft.setCursor(148, 168);
+  tft.print("SOS");
+
+  if (toast) {
+    tft.fillRect(0, 120, 240, 12, C_BG);
+    tft.setTextSize(1);
+    tft.setTextColor(C_WHITE);
+    tft.setCursor(18, 121);
+    tft.print(toast);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Dual-Network BLE Advertising (Google Find Hub + Apple Find My)
+// ---------------------------------------------------------------------------
+static void startBleSlot(BeaconMode mode, NetworkSlot slot) {
   BLEAdvertising adv = BLE.getAdvertising();
   adv.stop();
-  delay(50);
+  delay(35);
 
-  // Set distinct random static address for OK vs SOS
+  BLEAdvertisementData advData;
+  uint8_t macLsb[6];
+
+  if (slot == SLOT_GOOGLE) {
+    const uint8_t *eid = (mode == MODE_SOS) ? GOOGLE_SOS_EID : GOOGLE_OK_EID;
+    memcpy(macLsb, (mode == MODE_SOS) ? GOOGLE_MAC_SOS : GOOGLE_MAC_OK, 6);
+
+    uint8_t svcData[22];
+    svcData[0] = 0x41;               // FMDN frame type
+    memcpy(&svcData[1], eid, 20);    // 20-byte EID
+    svcData[21] = 0x00;              // Hashed flags
+
+    advData.setFlags(BLEAdvFlag::GeneralDisc | BLEAdvFlag::BrEdrNotSupported);
+    advData.setServiceData(BLEUUID(static_cast<uint16_t>(0xFEAA)), svcData, sizeof(svcData));
+  } else {
+    // Apple Offline Finding (Find My / OpenHaystack)
+    // Adv key = 28 bytes:
+    //   MAC = [adv_key[0] | 0xC0, adv_key[1..5]] (LSB-first for BTAddress)
+    //   Mfg = 0x4C 0x00 0x12 0x19 0x00 [adv_key[6..27]] [adv_key[0] >> 6] 0x00
+    const uint8_t *key = (mode == MODE_SOS) ? SOS_ADV_KEY : OK_ADV_KEY;
+    macLsb[5] = static_cast<uint8_t>(key[0] | 0xC0);
+    macLsb[4] = key[1];
+    macLsb[3] = key[2];
+    macLsb[2] = key[3];
+    macLsb[1] = key[4];
+    macLsb[0] = key[5];
+
+    uint8_t mfgData[27];
+    mfgData[0] = 0x12;  // Offline Finding type
+    mfgData[1] = 0x19;  // Length (25 bytes follow)
+    mfgData[2] = 0x00;  // Status byte
+    memcpy(&mfgData[3], &key[6], 22);
+    mfgData[25] = static_cast<uint8_t>(key[0] >> 6);
+    mfgData[26] = 0x00;  // Hint
+
+    advData.setManufacturerData(0x004C, mfgData, sizeof(mfgData));
+  }
+
   BLE.setOwnAddressType(BTAddress::Type::Random);
-  BTAddress customAddr(mac, BTAddress::Type::Random);
-  BTStatus addrSt = BLE.setOwnAddress(customAddr);
+  BTAddress customAddr(macLsb, BTAddress::Type::Random);
+  BLE.setOwnAddress(customAddr);
 
   adv.reset();
   adv.setScanResponse(false);
   adv.setType(BLEAdvType::NonConnectable);
   if (mode == MODE_SOS) {
-    adv.setInterval(40, 60);    // Faster burst for SOS pickup!
+    adv.setInterval(40, 60);
   } else {
-    adv.setInterval(100, 200);  // Battery-friendly for OK
+    adv.setInterval(100, 200);
   }
   adv.setAdvertisementData(advData);
 
   BTStatus st = adv.start(0);
-  isAdvertising = (st == BTStatus::OK);
-
-  Serial.printf("[BEACON] Mode=%s | addr_st=%d start_st=%d | MAC=%02X:%02X:%02X:%02X:%02X:%02X | Advertising=%s\n",
-                mode == MODE_SOS ? "SOS (EMERGENCY, 40-60ms)" : "OK (Phone Dead, 100-200ms)",
-                static_cast<int>(addrSt),
-                static_cast<int>(st),
-                mac[5], mac[4], mac[3], mac[2], mac[1], mac[0],
-                isAdvertising ? "YES" : "NO");
+  Serial.printf("[BLE] Mode=%s | Slot=%s | MAC=%02X:%02X:%02X:%02X:%02X:%02X | st=%d\n",
+                mode == MODE_SOS ? "SOS" : "OK",
+                slot == SLOT_GOOGLE ? "GOOGLE" : "APPLE",
+                macLsb[5], macLsb[4], macLsb[3], macLsb[2], macLsb[1], macLsb[0],
+                static_cast<int>(st));
 }
 
-static void switchMode(BeaconMode newMode) {
-  currentMode = newMode;
-  startGoogleFmdnBeacon(currentMode);
+// ---------------------------------------------------------------------------
+// Optional Instant Wi-Fi SOS Fallback (active when keys/wifi_secrets.h exists)
+// ---------------------------------------------------------------------------
+#if HAS_WIFI_SECRETS
+static bool smtpReadLine(WiFiClientSecure &cli, const char *expect) {
+  unsigned long t = millis();
+  while (millis() - t < 4000) {
+    if (cli.available()) {
+      String line = cli.readStringUntil('\n');
+      if (line.startsWith(expect)) return true;
+    }
+    delay(10);
+  }
+  return false;
+}
 
-  if (newMode == MODE_SOS) {
-    blinkBacklight(3, 120, 100);  // 3 quick flashes = SOS
-  } else {
-    blinkBacklight(1, 350, 0);    // 1 long flash = OK
+static bool sendInstantWifiSos() {
+  Serial.println("[WIFI] Trying saved Wi-Fi networks for instant SOS...");
+  WiFi.mode(WIFI_STA);
+  bool connected = false;
+  for (size_t i = 0; i < sizeof(SAVED_WIFIS) / sizeof(SAVED_WIFIS[0]); i++) {
+    WiFi.begin(SAVED_WIFIS[i].ssid, SAVED_WIFIS[i].password);
+    unsigned long t = millis();
+    while (WiFi.status() != WL_CONNECTED && millis() - t < 4000) delay(100);
+    if (WiFi.status() == WL_CONNECTED) {
+      connected = true;
+      Serial.printf("[WIFI] Connected to %s\n", SAVED_WIFIS[i].ssid);
+      break;
+    }
+    WiFi.disconnect(true);
+  }
+  if (!connected) {
+    WiFi.mode(WIFI_OFF);
+    return false;
+  }
+
+  WiFiClientSecure cli;
+  cli.setInsecure();
+  if (!cli.connect(WIFI_SMTP_HOST, WIFI_SMTP_PORT)) {
+    WiFi.disconnect(true);
+    WiFi.mode(WIFI_OFF);
+    return false;
+  }
+
+  auto b64 = [](const String &s) -> String {
+    static const char *tbl = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    String out;
+    int val = 0, valb = -6;
+    for (uint8_t c : s) {
+      val = (val << 8) + c;
+      valb += 8;
+      while (valb >= 0) { out += tbl[(val >> valb) & 0x3F]; valb -= 6; }
+    }
+    if (valb > -6) out += tbl[((val << 8) >> (valb + 8)) & 0x3F];
+    while (out.size() % 4) out += '=';
+    return out;
+  };
+
+  String cleanPass = String(WIFI_SMTP_PASS);
+  cleanPass.replace(" ", "");
+
+  bool ok = smtpReadLine(cli, "220");
+  cli.println("EHLO deadphone-sos");
+  ok = ok && smtpReadLine(cli, "250");
+  cli.println("AUTH LOGIN");
+  ok = ok && smtpReadLine(cli, "334");
+  cli.println(b64(String(WIFI_SMTP_USER)));
+  ok = ok && smtpReadLine(cli, "334");
+  cli.println(b64(cleanPass));
+  ok = ok && smtpReadLine(cli, "235");
+  cli.printf("MAIL FROM:<%s>\r\n", WIFI_SMTP_USER);
+  ok = ok && smtpReadLine(cli, "250");
+  cli.printf("RCPT TO:<%s>\r\n", WIFI_ALERT_TO);
+  ok = ok && smtpReadLine(cli, "250");
+  cli.println("DATA");
+  ok = ok && smtpReadLine(cli, "354");
+  cli.printf("From: %s\r\nTo: %s\r\nSubject: SOS ALERT [DIRECT WIFI]\r\n\r\n"
+             "INSTANT SOS triggered on Waveshare ESP32-S3!\r\n"
+             "Wi-Fi SSID: %s\r\nRSSI: %d dBm\r\n"
+             "Falling back to dual Google+Apple BLE beacons now.\r\n.\r\n",
+             WIFI_SMTP_USER, WIFI_ALERT_TO, WiFi.SSID().c_str(), WiFi.RSSI());
+  ok = ok && smtpReadLine(cli, "250");
+  cli.println("QUIT");
+  cli.stop();
+
+  WiFi.disconnect(true);
+  WiFi.mode(WIFI_OFF);
+  return ok;
+}
+#endif
+
+#include <LittleFS.h>
+
+// Persistent event logger (survives battery unplug/reboot; send 'L' on Serial to dump)
+static void logEvent(const char *msg) {
+  Serial.println(msg);
+  File f = LittleFS.open("/events.log", FILE_APPEND);
+  if (f) {
+    int pct = -1;
+    uint32_t mv = analogReadMilliVolts(PIN_BAT_ADC) * 2;
+    if (mv >= 1000) {
+      pct = constrain(map(static_cast<int>(mv), 3300, 4180, 0, 100), 0, 100);
+    }
+    f.printf("[%lus][BAT=%d%%] %s\n", millis() / 1000, pct, msg);
+    f.close();
   }
 }
 
+static void dumpEventLog() {
+  Serial.println("=== EVENT LOG START ===");
+  File f = LittleFS.open("/events.log", FILE_READ);
+  if (!f) {
+    Serial.println("(empty)");
+  } else {
+    while (f.available()) Serial.write(f.read());
+    f.close();
+  }
+  Serial.println("=== EVENT LOG END ===");
+}
+static void setMode(BeaconMode newMode, bool tryWifiOnSos = true) {
+  currentMode = newMode;
+  currentSlot = SLOT_GOOGLE;
+  lastSlotSwitch = millis();
+  setScreen(true);
+
+#if HAS_WIFI_SECRETS
+  if (newMode == MODE_SOS && tryWifiOnSos) {
+    drawUi("Trying Wi-Fi SOS...");
+    bool sent = sendInstantWifiSos();
+    drawUi(sent ? "Wi-Fi SOS SENT!" : "No Wi-Fi -> BLE active");
+  } else {
+    drawUi();
+  }
+#else
+  (void)tryWifiOnSos;
+  drawUi();
+#endif
+
+  logEvent(newMode == MODE_SOS ? "[MODE] SOS ON (40-60ms Google BLE)" : "[MODE] OK MODE (100-200ms Google BLE)");
+  startBleSlot(currentMode, currentSlot);
+}
+
+// ---------------------------------------------------------------------------
+// Setup & Loop
+// ---------------------------------------------------------------------------
 void setup() {
-  // 1. Latch battery power ON immediately so board stays alive without USB
   pinMode(PIN_BAT_EN, OUTPUT);
   digitalWrite(PIN_BAT_EN, HIGH);
 
-  // 2. Backlight OFF by default (low power!)
   pinMode(PIN_LCD_BL, OUTPUT);
-  digitalWrite(PIN_LCD_BL, LOW);
+  digitalWrite(PIN_LCD_BL, HIGH);
 
-  // 3. Configure physical side buttons (active LOW)
   pinMode(PIN_KEY_OK, INPUT_PULLUP);
   pinMode(PIN_KEY_SOS, INPUT_PULLUP);
   pinMode(PIN_KEY_PWR, INPUT_PULLUP);
 
   Serial.begin(115200);
-  delay(800);
-  Serial.println("\n=== deadphone-sos (Layer 1: Google Find Hub Beacon) ===");
-  Serial.println("Controls:");
-  Serial.println("  KEY_MINUS (GPIO 0) : OK mode  (1 long flash)");
-  Serial.println("  KEY_PLUS  (GPIO 4) : SOS mode (3 quick flashes)");
-  Serial.println("  KEY_PWR   (GPIO 5) : Hold 3s to power off");
+  delay(400);
+  Serial.println("\n=== deadphone-sos Layer 2 (Dual Google+Apple BLE + Touch UI) ===");
 
-  // 4. Lower CPU clock to 80MHz to save battery (plenty for BLE)
-  setCpuFrequencyMhz(80);
+  // Lower CPU clock slightly (160MHz keeps ST7789 + Touch snappy & saves power)
+  setCpuFrequencyMhz(160);
 
-  // 5. Init Arduino-ESP32 4.x built-in BLE stack
-  BTStatus st = BLE.begin("");
-  Serial.printf("[BLE] BLE.begin status=%d\n", static_cast<int>(st));
+  // Init Touch I2C
+  Wire.begin(PIN_TP_SDA, PIN_TP_SCL);
+
+  // Init ST7789 240x240 IPS LCD
+  spiLcd.begin(PIN_LCD_SCLK, -1, PIN_LCD_MOSI, PIN_LCD_CS);
+  tft.init(240, 240);
+  tft.setRotation(0);
+
+  // Init internal LittleFS event log (no external SD needed!)
+  if (LittleFS.begin(true)) {
+    logEvent("[BOOT] deadphone-sos started (100% Google BLE)");
+  }
+
+  // Init built-in BLE stack
+  BLE.begin("");
   delay(200);
   esp_ble_tx_power_set(ESP_BLE_PWR_TYPE_ADV, ESP_PWR_LVL_P9);
 
-  switchMode(MODE_OK);
+  setMode(MODE_OK, false);
 }
 
 void loop() {
   static unsigned long pwrPressStart = 0;
 
+  // Serial commands: 'L' = dump event log, 'C' = clear event log
+  if (Serial.available()) {
+    char cmd = static_cast<char>(Serial.read());
+    if (cmd == 'L' || cmd == 'l') {
+      dumpEventLog();
+    } else if (cmd == 'C' || cmd == 'c') {
+      LittleFS.remove("/events.log");
+      Serial.println("[LOG] Cleared.");
+    }
+  }
+
+#if ENABLE_APPLE_BEACON
+  // 1. Alternate Google Find Hub <-> Apple Find My every SLOT_DURATION_MS
+  if (millis() - lastSlotSwitch >= SLOT_DURATION_MS) {
+    lastSlotSwitch = millis();
+    currentSlot = (currentSlot == SLOT_GOOGLE) ? SLOT_APPLE : SLOT_GOOGLE;
+    startBleSlot(currentMode, currentSlot);
+    if (screenOn) drawNetworkBadge();
+  }
+#endif
+
+  // Periodic battery log every 10 minutes
+  static unsigned long lastLogBeat = 0;
+  if (millis() - lastLogBeat >= 600000) {
+    lastLogBeat = millis();
+    logEvent(currentMode == MODE_SOS ? "[ALIVE] SOS broadcasting" : "[ALIVE] OK broadcasting");
+  }
+
+  // 2. Refresh battery indicator every 15s while screen is awake
+  if (screenOn && (millis() - lastBatDraw >= 15000)) {
+    lastBatDraw = millis();
+    drawStatusHeader();
+  }
+
+  // 3. Auto-dim screen to save battery
+  if (screenOn && (millis() - lastUiTouch >= SCREEN_TIMEOUT_MS)) {
+    setScreen(false);
+  }
+
+  // 4. Touch input (CST816)
+  int16_t tx = 0, ty = 0;
+  if (readTouch(tx, ty)) {
+    if (!screenOn) {
+      setScreen(true);
+      drawUi();
+      delay(250);
+    } else if (ty >= 125) {
+      lastUiTouch = millis();
+      if (tx < 120) {
+        Serial.println("[TOUCH] OK");
+        setMode(MODE_OK, false);
+      } else {
+        Serial.println("[TOUCH] SOS");
+        setMode(MODE_SOS, true);
+      }
+      delay(300);
+    } else {
+      lastUiTouch = millis();
+    }
+  }
+
+  // 5. Physical Side Buttons
   if (digitalRead(PIN_KEY_OK) == LOW) {
     delay(40);
     if (digitalRead(PIN_KEY_OK) == LOW) {
-      Serial.println("[BTN] OK pressed");
-      switchMode(MODE_OK);
+      Serial.println("[BTN] OK");
+      setMode(MODE_OK, false);
       while (digitalRead(PIN_KEY_OK) == LOW) delay(20);
     }
   }
@@ -146,8 +524,8 @@ void loop() {
   if (digitalRead(PIN_KEY_SOS) == LOW) {
     delay(40);
     if (digitalRead(PIN_KEY_SOS) == LOW) {
-      Serial.println("[BTN] SOS pressed");
-      switchMode(MODE_SOS);
+      Serial.println("[BTN] SOS");
+      setMode(MODE_SOS, true);
       while (digitalRead(PIN_KEY_SOS) == LOW) delay(20);
     }
   }
@@ -157,28 +535,24 @@ void loop() {
       pwrPressStart = millis();
     } else if (millis() - pwrPressStart >= 3000) {
       Serial.println("[BTN] Powering off...");
-      blinkBacklight(2, 200, 150);
+      tft.fillScreen(C_BG);
+      tft.setTextColor(C_WHITE);
+      tft.setTextSize(2);
+      tft.setCursor(45, 110);
+      tft.print("POWERING OFF");
+      delay(600);
+      digitalWrite(PIN_LCD_BL, LOW);
       digitalWrite(PIN_BAT_EN, LOW);
-      delay(500);
+      delay(400);
       esp_deep_sleep_start();
     }
   } else if (pwrPressStart != 0) {
     if (millis() - pwrPressStart > 50 && millis() - pwrPressStart < 1500) {
-      Serial.printf("[STATUS] Mode=%s | Advertising=%s\n",
-                    currentMode == MODE_SOS ? "SOS" : "OK",
-                    isAdvertising ? "YES" : "NO");
-      blinkBacklight(currentMode == MODE_SOS ? 3 : 1, 100, 80);
+      setScreen(!screenOn);
+      if (screenOn) drawUi();
     }
     pwrPressStart = 0;
   }
 
-  static unsigned long lastLog = 0;
-  if (millis() - lastLog >= 30000) {
-    lastLog = millis();
-    Serial.printf("[ALIVE] Mode=%s | Uptime=%lus\n",
-                  currentMode == MODE_SOS ? "SOS" : "OK",
-                  millis() / 1000);
-  }
-
-  delay(25);
+  delay(20);
 }

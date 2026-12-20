@@ -28,7 +28,13 @@ from email.message import EmailMessage
 from pathlib import Path
 
 from dotenv import load_dotenv
-from findmy import AppleAccount, KeyPair, LocalAnisetteProvider, LoginState
+from findmy import (
+    AppleAccount,
+    KeyPair,
+    LocalAnisetteProvider,
+    LoginState,
+    RemoteAnisetteProvider,
+)
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 load_dotenv(REPO_ROOT / ".env")
@@ -109,11 +115,18 @@ def format_alert(label: str, description: str, report) -> tuple[str, str]:
 
 
 def interactive_login(account_path: Path) -> None:
-    print("=== One-Time Apple Find My Login (use a BURNER Apple ID!) ===")
-    email = input("Burner Apple ID email: ").strip()
+    print("=== One-Time Apple Find My Login ===")
+    email = input("Apple ID email: ").strip()
     password = getpass.getpass("Password: ")
 
-    anisette = LocalAnisetteProvider()
+    ani_url = os.getenv("ANISETTE_URL", "https://ani.sidestore.io").strip()
+    if ani_url.lower() == "local":
+        print("[ANISETTE] Using LocalAnisetteProvider...")
+        anisette = LocalAnisetteProvider()
+    else:
+        print(f"[ANISETTE] Using RemoteAnisetteProvider: {ani_url}")
+        anisette = RemoteAnisetteProvider(ani_url)
+
     acc = AppleAccount(anisette)
     state = acc.login(email, password)
 
