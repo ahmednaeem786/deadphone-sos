@@ -12,11 +12,13 @@ backups/
 
 # Secrets & keys (NEVER commit these!)
 keys/
+vendor/
 .env
 *.env
 *_keyfile
 *_devices.json
 *account*.json
+*secrets*.json
 *anisette*
 state.json
 
