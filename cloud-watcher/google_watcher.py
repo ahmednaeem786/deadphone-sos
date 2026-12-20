@@ -223,21 +223,21 @@ def format_and_send(label: str, description: str, report: dict) -> None:
     send_email(subject, body)
 
 
-_last_refresh_ts = 0.0
-REFRESH_INTERVAL_SECONDS = 6 * 3600  # Only re-announce every 6 hours (not every 2 min!)
+REFRESH_INTERVAL_SECONDS = 6 * 3600  # Only re-announce every 6 hours (persisted in state!)
 
 
 def poll_once() -> None:
-    global _last_refresh_ts
     state = load_state()
     now_str = datetime.now().strftime("%H:%M:%S")
     print(f"[{now_str}] Polling Google Find Hub...")
 
-    if time.time() - _last_refresh_ts >= REFRESH_INTERVAL_SECONDS:
+    last_refresh = float(state.get("last_refresh_ts", 0))
+    if time.time() - last_refresh >= REFRESH_INTERVAL_SECONDS:
         try:
             device_list = parse_device_list_protobuf(request_device_list())
             refresh_custom_trackers(device_list)
-            _last_refresh_ts = time.time()
+            state["last_refresh_ts"] = int(time.time())
+            save_state(state)
         except Exception as exc:
             print(f"  [WARN] Refresh step failed: {exc}")
 

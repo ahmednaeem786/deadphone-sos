@@ -1,0 +1,66 @@
+name: deadphone-sos Cloud Watcher (Google Find Hub)
+
+on:
+  schedule:
+    # Runs every 5 minutes 24/7 in the cloud (free on GitHub Actions!)
+    - cron: "*/5 * * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: google-watcher
+  cancel-in-progress: false
+
+jobs:
+  poll:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: Checkout deadphone-sos
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Clone GoogleFindMyTools (with fcmpushclient padding fix)
+        run: |
+          mkdir -p vendor keys
+          git clone --depth 1 --branch fix/fcm-b64-padding https://github.com/ahmednaeem786/GoogleFindMyTools.git vendor/GoogleFindMyTools
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r cloud-watcher/requirements.txt
+          pip install -r vendor/GoogleFindMyTools/requirements.txt
+
+      - name: Restore last-seen state cache (prevents duplicate emails)
+        uses: actions/cache@v4
+        with:
+          path: keys/google_state.json
+          key: google-state-${{ github.run_id }}
+          restore-keys: |
+            google-state-
+
+      - name: Write Google Find Hub secrets from GitHub Secrets
+        env:
+          GOOGLE_SECRETS_JSON: ${{ secrets.GOOGLE_SECRETS_JSON }}
+        run: |
+          if [ -z "$GOOGLE_SECRETS_JSON" ]; then
+            echo "ERROR: Missing GOOGLE_SECRETS_JSON repository secret!"
+            exit 1
+          fi
+          mkdir -p vendor/GoogleFindMyTools/Auth
+          printf '%s' "$GOOGLE_SECRETS_JSON" > vendor/GoogleFindMyTools/Auth/secrets.json
+
+      - name: Poll Google Find Hub & Send Gmail Alerts
+        env:
+          SMTP_HOST: smtp.gmail.com
+          SMTP_PORT: "465"
+          SMTP_USER: ${{ secrets.SMTP_USER }}
+          SMTP_APP_PASSWORD: ${{ secrets.SMTP_APP_PASSWORD }}
+          ALERT_RECIPIENTS: ${{ secrets.ALERT_RECIPIENTS }}
+        run: |
+          python cloud-watcher/google_watcher.py --once
