@@ -22,9 +22,11 @@ import os
 import smtplib
 import ssl
 import sys
+import threading
 import time
 from datetime import datetime, timezone
 from email.message import EmailMessage
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -36,6 +38,13 @@ if not GFMT_DIR.exists():
     raise RuntimeError(f"Missing {GFMT_DIR}. Clone leonboe1/GoogleFindMyTools there first.")
 
 load_dotenv(REPO_ROOT / ".env")
+
+# Allow cloud hosts (e.g. Render.com) to inject secrets.json via environment variable
+_env_secrets = os.getenv("GOOGLE_SECRETS_JSON", "").strip()
+if _env_secrets:
+    _secrets_file = GFMT_DIR / "Auth" / "secrets.json"
+    _secrets_file.parent.mkdir(parents=True, exist_ok=True)
+    _secrets_file.write_text(_env_secrets, encoding="utf-8")
 
 # GoogleFindMyTools expects CWD to be its own root for Auth/secrets.json
 sys.path.insert(0, str(GFMT_DIR))
@@ -224,12 +233,43 @@ def format_and_send(label: str, description: str, report: dict) -> None:
 
 
 REFRESH_INTERVAL_SECONDS = 6 * 3600  # Only re-announce every 6 hours (persisted in state!)
+STALE_STARTUP_SECONDS = int(os.getenv("STALE_STARTUP_SECONDS", "900"))  # Skip alerts >15m old on fresh boot
+_HEALTH_STATE = {"started_at": int(time.time()), "last_poll_ts": 0, "polls": 0}
+
+
+def start_health_server(port: int) -> None:
+    """Lightweight HTTP health endpoint so Render.com + cron-job.org keep the container awake 24/7."""
+
+    class HealthHandler(BaseHTTPRequestHandler):
+        def _send_ok(self, send_body: bool) -> None:
+            payload = json.dumps({"status": "ok", **_HEALTH_STATE}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            if send_body:
+                self.wfile.write(payload)
+
+        def do_GET(self) -> None:  # noqa: N802
+            self._send_ok(True)
+
+        def do_HEAD(self) -> None:  # noqa: N802
+            self._send_ok(False)
+
+        def log_message(self, format: str, *args) -> None:  # noqa: A002
+            return  # Keep Render logs clean
+
+    server = ThreadingHTTPServer(("0.0.0.0", port), HealthHandler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    print(f"[HEALTH] HTTP health server listening on 0.0.0.0:{port}")
 
 
 def poll_once() -> None:
     state = load_state()
     now_str = datetime.now().strftime("%H:%M:%S")
     print(f"[{now_str}] Polling Google Find Hub...")
+    _HEALTH_STATE["last_poll_ts"] = int(time.time())
+    _HEALTH_STATE["polls"] += 1
 
     last_refresh = float(state.get("last_refresh_ts", 0))
     if time.time() - last_refresh >= REFRESH_INTERVAL_SECONDS:
@@ -259,6 +299,15 @@ def poll_once() -> None:
             print(f"  [{label}] Same report as before ({dt}).")
             continue
 
+        # On a fresh ephemeral container boot (e.g. Render restart), avoid re-emailing old reports
+        age_s = time.time() - latest["timestamp"]
+        if last_ts == 0 and STALE_STARTUP_SECONDS > 0 and age_s > STALE_STARTUP_SECONDS:
+            dt = datetime.fromtimestamp(latest["timestamp"]).strftime("%Y-%m-%d %H:%M:%S")
+            print(f"  [{label}] Fresh boot baseline set to existing report ({dt}); skipping stale alert.")
+            state[label] = latest["timestamp"]
+            save_state(state)
+            continue
+
         print(f"  [{label}] NEW PING! Sending email alert...")
         format_and_send(label, description, latest)
         state[label] = latest["timestamp"]
@@ -270,14 +319,21 @@ def main() -> None:
     parser.add_argument("--once", action="store_true", help="Poll once and exit.")
     args = parser.parse_args()
 
-    interval = int(os.getenv("POLL_INTERVAL_SECONDS", "180"))
+    interval = int(os.getenv("POLL_INTERVAL_SECONDS", "60"))
     if args.once:
         poll_once()
         return
 
+    health_port = os.getenv("PORT", "").strip()
+    if health_port.isdigit():
+        start_health_server(int(health_port))
+
     print(f"Watching Google Find Hub every {interval}s. Press Ctrl+C to stop.")
     while True:
-        poll_once()
+        try:
+            poll_once()
+        except Exception as exc:
+            print(f"[ERROR] Poll loop exception: {exc}")
         time.sleep(interval)
 
 

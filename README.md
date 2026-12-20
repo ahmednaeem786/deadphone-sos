@@ -17,7 +17,7 @@ When your phone dies or has no service, turn on the box, tap **`OK`** or **`SOS`
                    [Nearby Android Phones] ──► [Google Find Hub Network]
                                                         │
                                                         ▼
-                                       [24/7 Cloud Watcher (GitHub Actions)]
+                                       [24/7 Cloud Watcher (Render.com Free)]
                                           (cloud-watcher/google_watcher.py)
                                                         │
                                                         ▼
@@ -42,8 +42,9 @@ When your phone dies or has no service, turn on the box, tap **`OK`** or **`SOS`
   - Automatically pauses & resumes BLE advertising around scans and logs snapshots.
 - **Persistent LittleFS Event Log (`/events.log`):**
   - Records every boot, mode change, radar snapshot, and 10-minute battery heartbeat across reboots/unplugs.
-- **24/7 Cloud Hosting (GitHub Actions):**
-  - Scheduled workflow (`.github/workflows/google-watcher.yml`) polls Google Find Hub every 5 minutes using encrypted GitHub Secrets, caches `keys/google_state.json` to prevent duplicate alerts, and persists the 6-hour key re-announcement timer.
+- **24/7 Cloud Hosting (Render.com Free Tier + `cron-job.org` Keep-Alive):**
+  - Root `Dockerfile` deploys `google_watcher.py` on Render.com (zero credit card) polling every **60 seconds**, with a built-in `/health` HTTP endpoint (kept awake 24/7 by a free 10-min `cron-job.org` ping), `GOOGLE_SECRETS_JSON` env-var injection, and a 15-minute fresh-boot stale-alert guard so container restarts never re-email old pings.
+  - `.github/workflows/google-watcher.yml` remains available for manual `workflow_dispatch` runs (cron disabled to avoid FCM collisions).
 - **Apple Find My Dual-Network Support (Ready):**
   - Full Apple Offline Finding (`0x004C`) advertising slot + `omni_watcher.py` implemented and verified over BLE (`ENABLE_APPLE_BEACON 0` until upstream Anisette patches Apple's `-29003` provisioning check).
 
@@ -89,8 +90,9 @@ deadphone-sos/
 │   ├── omni_watcher.py            # Unified Google + Apple watcher
 │   ├── generate_keys.py           # OpenHaystack / FindMy.py OK & SOS key generator
 │   └── requirements.txt           # Python dependencies
+├── Dockerfile                     # Render.com 24/7 Free Tier container (Python 3.12 + GoogleFindMyTools)
 ├── .github/workflows/
-│   └── google-watcher.yml         # 24/7 GitHub Actions scheduled cloud watcher
+│   └── google-watcher.yml         # Manual-trigger GitHub Actions cloud watcher backup
 ├── keys/                          # LOCAL ONLY (gitignored!) — EIDs, Wi-Fi creds, tokens, state
 ├── backups/                       # LOCAL ONLY (gitignored!) — stock 16MB flash dump
 ├── vendor/                        # LOCAL ONLY (gitignored!) — GoogleFindMyTools checkout
@@ -124,12 +126,15 @@ python cloud-watcher/google_watcher.py
 pio run -d firmware -t upload --upload-port COM8
 ```
 
-### 3. 24/7 Cloud Hosting (GitHub Actions)
-Add 4 repository secrets under **Settings → Secrets and variables → Actions**:
-- `GOOGLE_SECRETS_JSON` — contents of `vendor/GoogleFindMyTools/Auth/secrets.json`
-- `SMTP_USER` — sender Gmail address
-- `SMTP_APP_PASSWORD` — 16-character Google App Password
-- `ALERT_RECIPIENTS` — comma-separated family email addresses
+### 3. 24/7 Cloud Hosting (Render.com Free Tier — Zero Credit Card)
+1. Create a **New → Web Service** on [render.com](https://render.com), connect this GitHub repo (`main`), pick **Docker** runtime + **Free** instance type (**Singapore** region).
+2. Add Environment Variables:
+   - `GOOGLE_SECRETS_JSON` — contents of `vendor/GoogleFindMyTools/Auth/secrets.json`
+   - `SMTP_USER` — sender Gmail address
+   - `SMTP_APP_PASSWORD` — 16-character Google App Password
+   - `ALERT_RECIPIENTS` — comma-separated family email addresses
+   - `POLL_INTERVAL_SECONDS` — `60`
+3. Deploy, then add a free 10-minute ping to `https://<your-service>.onrender.com/health` on [cron-job.org](https://cron-job.org) so Render never sleeps.
 
 ---
 

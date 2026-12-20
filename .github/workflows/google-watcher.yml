@@ -1,9 +1,8 @@
 name: deadphone-sos Cloud Watcher (Google Find Hub)
 
 on:
-  schedule:
-    # Runs every 5 minutes 24/7 in the cloud (free on GitHub Actions!)
-    - cron: "*/5 * * * *"
+  # Disabled cron schedule to avoid FCM session collisions with 24/7 Render.com hosting.
+  # Trigger manually anytime via Actions -> Run workflow.
   workflow_dispatch:
 
 concurrency:
