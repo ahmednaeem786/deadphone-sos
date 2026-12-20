@@ -135,7 +135,7 @@ Add 4 repository secrets under **Settings → Secrets and variables → Actions*
 
 ## Roadmap (Prioritized Build Order)
 
-1. **Idle / Stop Broadcasting Toggle + Periodic Open Wi-Fi Auto-Retry in `SOS`** — pause BLE from touchscreen without powering off, plus auto-retry open Wi-Fi every 2–3 min while in `SOS`
+1. **Idle / Stop Broadcasting Toggle + Slide-to-Unlock + Periodic Open Wi-Fi Auto-Retry in `SOS`** — pause BLE from touchscreen without powering off, add a smooth slide-to-unlock lock screen, plus auto-retry open Wi-Fi every 2–3 min while in `SOS`
 2. **Emergency Info (ICE) Screen + PIN-Locked Dead-Phone Survival Card** — public emergency contact/QR screen + PIN-locked family numbers, addresses, & critical refs
 3. **Offline 2FA / TOTP Authenticator + USB Auto-Typer** — PIN-locked 6-digit TOTP codes + native USB-OTG keyboard auto-type
 4. **Auto Fall / Impact SOS (`QMI8658` 6-axis IMU @ `0x6B`)** — 15s cancel countdown on hard impact + motion-adaptive BLE interval
