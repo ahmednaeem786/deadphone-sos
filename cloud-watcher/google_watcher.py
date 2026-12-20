@@ -1,0 +1,285 @@
+"""deadphone-sos Layer 1 Watcher: Google Find Hub -> Gmail SMTP Alert.
+
+Uses `vendor/GoogleFindMyTools` (already logged in via Auth/secrets.json) to:
+  1. Refresh custom tracker announcements (prevents the 3-4 day expiry!)
+  2. Poll both OK and SOS trackers
+  3. Send a Gmail SMTP alert whenever a new location report arrives
+
+Usage:
+  1. Single poll check (great for testing or cron):
+       python cloud-watcher/google_watcher.py --once
+
+  2. Continuous polling loop (default, every POLL_INTERVAL_SECONDS):
+       python cloud-watcher/google_watcher.py
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import smtplib
+import ssl
+import sys
+import time
+from datetime import datetime, timezone
+from email.message import EmailMessage
+from pathlib import Path
+
+from dotenv import load_dotenv
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+GFMT_DIR = REPO_ROOT / "vendor" / "GoogleFindMyTools"
+
+if not GFMT_DIR.exists():
+    raise RuntimeError(f"Missing {GFMT_DIR}. Clone leonboe1/GoogleFindMyTools there first.")
+
+load_dotenv(REPO_ROOT / ".env")
+
+# GoogleFindMyTools expects CWD to be its own root for Auth/secrets.json
+sys.path.insert(0, str(GFMT_DIR))
+os.chdir(GFMT_DIR)
+
+from Auth.fcm_receiver import FcmReceiver  # noqa: E402
+from FMDNCrypto.foreign_tracker_cryptor import decrypt  # noqa: E402
+from KeyBackup.cloud_key_decryptor import decrypt_aes_gcm  # noqa: E402
+from NovaApi.ExecuteAction.LocateTracker.decrypt_locations import (  # noqa: E402
+    create_google_maps_link,
+    is_mcu_tracker,
+    retrieve_identity_key,
+)
+from NovaApi.ExecuteAction.LocateTracker.location_request import (  # noqa: E402
+    create_location_request,
+)
+from NovaApi.ListDevices.nbe_list_devices import request_device_list  # noqa: E402
+from NovaApi.nova_request import nova_request  # noqa: E402
+from NovaApi.scopes import NOVA_ACTION_API_SCOPE  # noqa: E402
+from NovaApi.util import generate_random_uuid  # noqa: E402
+from ProtoDecoders import Common_pb2, DeviceUpdate_pb2  # noqa: E402
+from ProtoDecoders.decoder import (  # noqa: E402
+    parse_device_list_protobuf,
+    parse_device_update_protobuf,
+)
+from SpotApi.UploadPrecomputedPublicKeyIds.upload_precomputed_public_key_ids import (  # noqa: E402
+    refresh_custom_trackers,
+)
+
+# Default tracker mapping (override via .env if needed)
+TRACKERS = [
+    (
+        "OK",
+        "Phone dead, I'm OK",
+        os.getenv("GOOGLE_OK_CANONIC_ID", "6b2344f6-0000-21d7-8999-441030409d53"),
+    ),
+    (
+        "SOS",
+        "EMERGENCY - NEED HELP",
+        os.getenv("GOOGLE_SOS_CANONIC_ID", "6b23a9ac-0000-26ca-b68f-3c286d440bc2"),
+    ),
+]
+
+STATE_PATH = REPO_ROOT / os.getenv("GOOGLE_STATE_FILE", "keys/google_state.json")
+
+
+def load_state() -> dict:
+    if STATE_PATH.exists():
+        try:
+            return json.loads(STATE_PATH.read_text(encoding="utf-8"))
+        except json.JSONDecodeError:
+            return {}
+    return {}
+
+
+def save_state(state: dict) -> None:
+    STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
+    STATE_PATH.write_text(json.dumps(state, indent=2), encoding="utf-8")
+
+
+def send_email(subject: str, body: str) -> None:
+    host = os.getenv("SMTP_HOST", "smtp.gmail.com")
+    port = int(os.getenv("SMTP_PORT", "465"))
+    user = os.getenv("SMTP_USER", "").strip()
+    password = os.getenv("SMTP_APP_PASSWORD", "").replace(" ", "").strip()
+    recipients_raw = os.getenv("ALERT_RECIPIENTS", "").strip()
+
+    if not user or not password or not recipients_raw:
+        raise RuntimeError(
+            "Missing SMTP_USER, SMTP_APP_PASSWORD, or ALERT_RECIPIENTS in .env"
+        )
+
+    recipients = [r.strip() for r in recipients_raw.split(",") if r.strip()]
+
+    msg = EmailMessage()
+    msg["From"] = user
+    msg["To"] = ", ".join(recipients)
+    msg["Subject"] = subject
+    msg.set_content(body)
+
+    context = ssl.create_default_context()
+    with smtplib.SMTP_SSL(host, port, context=context, timeout=20) as server:
+        server.login(user, password)
+        server.send_message(msg)
+
+    print(f"[EMAIL] Sent '{subject}' to {', '.join(recipients)}")
+
+
+def fetch_latest_locations(canonic_id: str, timeout_s: int = 25) -> list[dict]:
+    result = None
+    request_uuid = generate_random_uuid()
+
+    def handle_response(response):
+        nonlocal result
+        update = parse_device_update_protobuf(response)
+        if update.fcmMetadata.requestUuid == request_uuid:
+            result = update
+
+    fcm_token = FcmReceiver().register_for_location_updates(handle_response)
+    hex_payload = create_location_request(canonic_id, fcm_token, request_uuid)
+    nova_request(NOVA_ACTION_API_SCOPE, hex_payload)
+
+    waited = 0.0
+    while result is None and waited < timeout_s:
+        time.sleep(0.2)
+        waited += 0.2
+
+    if result is None:
+        raise TimeoutError(f"Timed out waiting for location response ({timeout_s}s)")
+
+    device_reg = result.deviceMetadata.information.deviceRegistration
+    identity_key = retrieve_identity_key(device_reg)
+    is_mcu = is_mcu_tracker(device_reg)
+
+    proto_reports = (
+        result.deviceMetadata.information.locationInformation.reports
+        .recentLocationAndNetworkLocations
+    )
+    locs = list(proto_reports.networkLocations)
+    times = list(proto_reports.networkLocationTimestamps)
+    if proto_reports.HasField("recentLocation"):
+        locs.append(proto_reports.recentLocation)
+        times.append(proto_reports.recentLocationTimestamp)
+
+    parsed = []
+    for loc, ts in zip(locs, times):
+        if loc.status == Common_pb2.Status.SEMANTIC:
+            parsed.append({
+                "timestamp": int(ts.seconds),
+                "semantic": loc.semanticLocation.locationName,
+                "is_own": True,
+            })
+            continue
+
+        enc = loc.geoLocation.encryptedReport.encryptedLocation
+        pub_rand = loc.geoLocation.encryptedReport.publicKeyRandom
+        if pub_rand == b"":
+            dec = decrypt_aes_gcm(hashlib.sha256(identity_key).digest(), enc)
+        else:
+            offset = 0 if is_mcu else loc.geoLocation.deviceTimeOffset
+            dec = decrypt(identity_key, enc, pub_rand, offset)
+
+        proto_loc = DeviceUpdate_pb2.Location()
+        proto_loc.ParseFromString(dec)
+        parsed.append({
+            "timestamp": int(ts.seconds),
+            "latitude": proto_loc.latitude / 1e7,
+            "longitude": proto_loc.longitude / 1e7,
+            "accuracy": loc.geoLocation.accuracy,
+            "is_own": bool(loc.geoLocation.encryptedReport.isOwnReport),
+        })
+
+    parsed.sort(key=lambda r: r["timestamp"], reverse=True)
+    return parsed
+
+
+def format_and_send(label: str, description: str, report: dict) -> None:
+    ts = datetime.fromtimestamp(report["timestamp"], tz=timezone.utc).astimezone()
+    ts_str = ts.strftime("%Y-%m-%d %H:%M:%S %Z")
+
+    if "semantic" in report:
+        loc_block = f"Place:  {report['semantic']}"
+    else:
+        lat = report["latitude"]
+        lon = report["longitude"]
+        acc = report.get("accuracy", 0)
+        maps_url = create_google_maps_link(lat, lon)
+        loc_block = (
+            f"Coords: {lat:.6f}, {lon:.6f} (accuracy: ±{acc:.0f}m)\n"
+            f"Map:    {maps_url}"
+        )
+
+    subject = (
+        f"🚨 SOS ALERT — NEED HELP ({ts_str})"
+        if label == "SOS"
+        else f"🟢 Status Check-In: {label} ({ts_str})"
+    )
+    body = (
+        f"Status: {label} — {description}\n"
+        f"Time:   {ts_str}\n"
+        f"{loc_block}\n"
+        f"Source: Google Find Hub ({'own phone' if report['is_own'] else 'crowdsourced'})\n\n"
+        f"Sent automatically by deadphone-sos."
+    )
+    send_email(subject, body)
+
+
+_last_refresh_ts = 0.0
+REFRESH_INTERVAL_SECONDS = 6 * 3600  # Only re-announce every 6 hours (not every 2 min!)
+
+
+def poll_once() -> None:
+    global _last_refresh_ts
+    state = load_state()
+    now_str = datetime.now().strftime("%H:%M:%S")
+    print(f"[{now_str}] Polling Google Find Hub...")
+
+    if time.time() - _last_refresh_ts >= REFRESH_INTERVAL_SECONDS:
+        try:
+            device_list = parse_device_list_protobuf(request_device_list())
+            refresh_custom_trackers(device_list)
+            _last_refresh_ts = time.time()
+        except Exception as exc:
+            print(f"  [WARN] Refresh step failed: {exc}")
+
+    for label, description, canonic_id in TRACKERS:
+        try:
+            reports = fetch_latest_locations(canonic_id)
+        except Exception as exc:
+            print(f"  [{label}] Error: {exc}")
+            continue
+
+        if not reports:
+            print(f"  [{label}] No location reports yet.")
+            continue
+
+        latest = reports[0]
+        last_ts = int(state.get(label, 0))
+        if latest["timestamp"] <= last_ts:
+            dt = datetime.fromtimestamp(latest["timestamp"]).strftime("%Y-%m-%d %H:%M:%S")
+            print(f"  [{label}] Same report as before ({dt}).")
+            continue
+
+        print(f"  [{label}] NEW PING! Sending email alert...")
+        format_and_send(label, description, latest)
+        state[label] = latest["timestamp"]
+        save_state(state)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="deadphone-sos Google Find Hub watcher.")
+    parser.add_argument("--once", action="store_true", help="Poll once and exit.")
+    args = parser.parse_args()
+
+    interval = int(os.getenv("POLL_INTERVAL_SECONDS", "180"))
+    if args.once:
+        poll_once()
+        return
+
+    print(f"Watching Google Find Hub every {interval}s. Press Ctrl+C to stop.")
+    while True:
+        poll_once()
+        time.sleep(interval)
+
+
+if __name__ == "__main__":
+    main()
