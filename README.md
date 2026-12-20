@@ -1,59 +1,137 @@
 # deadphone-sos
 
-Pocketable, zero-SIM, dead-phone SOS & status beacon built on the **Waveshare ESP32-S3-Touch-LCD-1.54** (16MB Flash, 8MB PSRAM, Touch + Battery).
+Pocketable, zero-SIM, dead-phone SOS & everyday-carry (EDC) personal beacon built on the **Waveshare ESP32-S3-Touch-LCD-1.54** (16MB Flash, 8MB PSRAM, 240×240 IPS Touch, 6-axis IMU, Dual Mic + Speaker, MicroSD, Battery).
+
+When your phone dies or has no service, turn on the box, tap **`OK`** or **`SOS`**, and nearby Android phones (plus any open/saved Wi-Fi) silently relay your live status + Google Maps location to your family's email—with **zero SIM card, zero monthly fees, and zero apps for your family to install**.
+
+---
 
 ## Architecture
 
 ```text
 [Waveshare ESP32-S3-Touch-LCD-1.54]
-   │  (BLE Find My beacons: Key A = OK / Key B = SOS)
-   ▼
-[Nearby iPhone / Android*]  ──►  [Apple Find My Network*]
-                                         │
-                                         ▼
-                        [Cloud Watcher (Python + FindMy.py)]
-                        (GitHub Actions / Oracle Free / Local)
-                                         │
-                                         ▼
-                     [Gmail SMTP Alert + Google Maps Link]
-                        (Zero extra apps needed for family!)
+   ├── (Instant ~2s path)  Saved / Open Public Wi-Fi ──► Direct Gmail SMTP Alert
+   └── (Zero-Wi-Fi path)   Google Find Hub FMDN BLE (20-30ms SOS / 100-200ms OK)
+                              │  (+ Apple Find My slot ready via ENABLE_APPLE_BEACON)
+                              ▼
+                   [Nearby Android Phones] ──► [Google Find Hub Network]
+                                                        │
+                                                        ▼
+                                       [24/7 Cloud Watcher (GitHub Actions)]
+                                          (cloud-watcher/google_watcher.py)
+                                                        │
+                                                        ▼
+                                     [Gmail SMTP Alert + Google Maps Link]
+                                        (Zero extra apps needed for family!)
 ```
 
-*\*Layer 2 adds Google Find Hub alternating BLE beacons; Layer 3 adds Wi-Fi fallback & Touch UI.*
+---
+
+## Implemented Features
+
+- **Google Find Hub (FMDN) BLE Beacon (`100%` airtime):**
+  - Distinct spec-compliant static random BLE MACs for **`OK`** (`C2:D1:E2:00:00:01`, `100–200ms`) and **`SOS`** (`C2:D1:E2:00:00:02`, `20–30ms` max TX `+9 dBm`) so Android never caches `OK` over `SOS`.
+  - Field-tested with **1–2.5 min** end-to-end crowdsourced `SOS` email delivery.
+- **Instant Saved + Open Public Wi-Fi SMTP Fallback:**
+  - When **`SOS`** is triggered, checks any saved Wi-Fi networks in gitignored `keys/wifi_secrets.h` and up to 3 strongest open public Wi-Fis, verifying real SMTP delivery per network before falling back to BLE.
+- **1.54" 240×240 Color Touch UI (`ST7789` + `CST816`):**
+  - Big green **`OK`** and red **`SOS`** touch buttons, live active mode banner, calibrated **Battery %** header (`1:2` divider on `GPIO 1`), and **8s auto-dim** backlight (tap anywhere or short-press Power to wake).
+  - **600ms hold-to-switch** on physical `OK` / `SOS` side buttons to prevent accidental pocket bumps.
+- **Live Signal Radar Screen:**
+  - 1-tap **`SIGNAL RADAR`** page showing nearby **BLE Total**, **Android/Samsung**, **Apple/iOS**, **Open / Total Wi-Fi APs**, **Best RSSI**, and a **Relay Coverage rating (`STRONG` / `FAIR` / `LOW`)**.
+  - Automatically pauses & resumes BLE advertising around scans and logs snapshots.
+- **Persistent LittleFS Event Log (`/events.log`):**
+  - Records every boot, mode change, radar snapshot, and 10-minute battery heartbeat across reboots/unplugs.
+- **24/7 Cloud Hosting (GitHub Actions):**
+  - Scheduled workflow (`.github/workflows/google-watcher.yml`) polls Google Find Hub every 5 minutes using encrypted GitHub Secrets, caches `keys/google_state.json` to prevent duplicate alerts, and persists the 6-hour key re-announcement timer.
+- **Apple Find My Dual-Network Support (Ready):**
+  - Full Apple Offline Finding (`0x004C`) advertising slot + `omni_watcher.py` implemented and verified over BLE (`ENABLE_APPLE_BEACON 0` until upstream Anisette patches Apple's `-29003` provisioning check).
+
+---
+
+## Hardware Pinout (`Waveshare ESP32-S3-Touch-LCD-1.54`)
+
+| Function | GPIO / I2C | Notes |
+| :--- | :--- | :--- |
+| **Battery Latch (`BAT_EN`)** | `GPIO 2` | Held `HIGH` on boot so box stays alive on battery; set `LOW` on 3s Power hold |
+| **Battery ADC (`BAT_ADC`)** | `GPIO 1` | 1:2 voltage divider (`raw_mV * 3` → `3300–4180mV` = `0–100%`) |
+| **Side Buttons** | `GPIO 0` (`OK`), `GPIO 4` (`SOS`), `GPIO 5` (`PWR`) | Active `LOW`; `OK`/`SOS` require `600ms` hold; `PWR` hold `3s` powers off |
+| **ST7789 LCD (SPI)** | `SCLK=38`, `MOSI=39`, `RST=40`, `DC=45`, `CS=21`, `BL=46` | 240×240 IPS, backlight auto-dims to save battery |
+| **CST816 Touch (I2C)** | `SDA=42`, `SCL=41`, `RST=47`, `INT=48` (`0x15`) | 180° rotated (`239 - x`, `239 - y`) |
+| **Other I2C Peripherals** | `0x18` (`ES8311`), `0x40` (`ES7210`), `0x6B` (`QMI8658`) | Speaker, dual mic, and 6-axis IMU on shared `SDA=42 / SCL=41` bus |
+
+---
+
+## Controls & Serial Debug Commands (`115200` baud)
+
+- **Touchscreen:** Tap **`OK`**, **`SOS`**, or **`SIGNAL RADAR`** (`SCAN` / `BACK`).
+- **Physical Buttons:** Hold **`OK` (left)** or **`SOS` (right)** for `0.6s`; short-press **`PWR`** to toggle screen; hold **`PWR` 3s** to power off completely.
+- **USB Serial Commands:**
+  - `L` — Dump persistent LittleFS event log (`/events.log`)
+  - `C` — Clear event log
+  - `B` — Print live raw `BAT_ADC` millivolts & calibrated percentage
+  - `R` — Run Live Signal Radar scan
+  - `T` — Scan I2C bus (`SDA=42, SCL=41`)
+
+---
 
 ## Repository Layout
 
 ```text
 deadphone-sos/
-├── firmware/           # ESP32-S3-Touch-LCD-1.54 firmware (BLE + UI + Wi-Fi)
-├── cloud-watcher/      # Key generator + FindMy.py poller + Gmail SMTP notifier
-├── .github/workflows/  # Scheduled cloud cron workflow (optional)
-├── keys/               # LOCAL ONLY (gitignored!) — private keys & session tokens
-├── backups/            # LOCAL ONLY (gitignored!) — stock 16MB flash dump
-├── .env.example        # Template for SMTP & key paths
-└── .gitignore          # Protects all keys, backups, tokens, and binaries
+├── firmware/
+│   ├── platformio.ini             # ESP32-S3 PlatformIO config (Arduino 4.x + Adafruit GFX/ST7789)
+│   ├── src/main.cpp               # Dual-network BLE, Wi-Fi SMTP fallback, Touch UI, Radar, LittleFS log
+│   └── wifi_secrets.example.h     # Template for optional keys/wifi_secrets.h
+├── cloud-watcher/
+│   ├── google_watcher.py          # Google Find Hub -> Gmail SMTP watcher (6h persisted key refresh)
+│   ├── watcher.py                 # Apple Find My (FindMy.py) -> Gmail SMTP watcher + --login / --test-email
+│   ├── omni_watcher.py            # Unified Google + Apple watcher
+│   ├── generate_keys.py           # OpenHaystack / FindMy.py OK & SOS key generator
+│   └── requirements.txt           # Python dependencies
+├── .github/workflows/
+│   └── google-watcher.yml         # 24/7 GitHub Actions scheduled cloud watcher
+├── keys/                          # LOCAL ONLY (gitignored!) — EIDs, Wi-Fi creds, tokens, state
+├── backups/                       # LOCAL ONLY (gitignored!) — stock 16MB flash dump
+├── vendor/                        # LOCAL ONLY (gitignored!) — GoogleFindMyTools checkout
+├── .env.example                   # Template for local SMTP & watcher settings
+└── .gitignore                     # Protects all keys, backups, tokens, vendor, .pio, and binaries
 ```
 
-## Quick Start (Layer 1 — Apple Find My + Gmail SMTP)
+---
 
-1. Activate `.venv` and install dependencies:
-   ```powershell
-   .\.venv\Scripts\Activate.ps1
-   pip install -r cloud-watcher/requirements.txt
-   ```
-2. Generate `OK` and `SOS` key pairs (saved inside gitignored `keys/`):
-   ```powershell
-   python cloud-watcher/generate_keys.py
-   ```
-3. Copy `.env.example` to `.env` and fill in your Gmail App Password + recipients.
-4. *(One-time)* Log in to your **burner Apple ID** to save `keys/account.json`:
-   ```powershell
-   python cloud-watcher/watcher.py --login
-   ```
-5. Run the watcher:
-   ```powershell
-   python cloud-watcher/watcher.py
-   ```
+## Quick Start
+
+### 1. Local Python Watcher (Google Find Hub + Gmail SMTP)
+```powershell
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+pip install -r cloud-watcher/requirements.txt
+
+# Clone GoogleFindMyTools (with FCM base64 padding fix) into gitignored vendor/
+git clone --depth 1 --branch fix/fcm-b64-padding https://github.com/ahmednaeem786/GoogleFindMyTools.git vendor/GoogleFindMyTools
+pip install -r vendor/GoogleFindMyTools/requirements.txt
+
+# Configure .env (copy .env.example -> .env) and verify Gmail SMTP
+python cloud-watcher/watcher.py --test-email
+
+# Register OK & SOS trackers once, save EIDs into keys/google_eids.h, then run:
+python cloud-watcher/google_watcher.py
+```
+
+### 2. Flash Firmware (`PlatformIO`)
+```powershell
+pio run -d firmware -t upload --upload-port COM8
+```
+
+### 3. 24/7 Cloud Hosting (GitHub Actions)
+Add 4 repository secrets under **Settings → Secrets and variables → Actions**:
+- `GOOGLE_SECRETS_JSON` — contents of `vendor/GoogleFindMyTools/Auth/secrets.json`
+- `SMTP_USER` — sender Gmail address
+- `SMTP_APP_PASSWORD` — 16-character Google App Password
+- `ALERT_RECIPIENTS` — comma-separated family email addresses
+
+---
 
 ## Roadmap (Prioritized Build Order)
 
@@ -66,6 +144,8 @@ deadphone-sos/
 7. **Oracle Always Free VPS Hosting** — 1-minute 24/7 polling with zero GitHub Actions minute limits
 8. **Apple Find My Dual-Network Slot** — already coded; flip `ENABLE_APPLE_BEACON 1` once `keys/account.json` is generated / upstream Anisette patches `-29003`
 
+---
+
 ## Security Notice
 
-Never commit anything from `keys/`, `backups/`, `.env`, or `*.bin` files. Always keep this repository **private** if you store deployment configs or run GitHub Actions.
+Never commit anything from `keys/`, `backups/`, `vendor/`, `.env`, or `*.bin` files. Always keep this repository **private** if you store deployment configs or run GitHub Actions.
