@@ -17,7 +17,7 @@ When your phone dies or has no service, turn on the box, tap **`OK`** or **`SOS`
                    [Nearby Android Phones] ──► [Google Find Hub Network]
                                                         │
                                                         ▼
-                                       [24/7 Cloud Watcher (Render.com Free)]
+                                       [24/7 Cloud Watcher (Azure for Students VM)]
                                           (cloud-watcher/google_watcher.py)
                                                         │
                                                         ▼
@@ -42,9 +42,9 @@ When your phone dies or has no service, turn on the box, tap **`OK`** or **`SOS`
   - Automatically pauses & resumes BLE advertising around scans and logs snapshots.
 - **Persistent LittleFS Event Log (`/events.log`):**
   - Records every boot, mode change, radar snapshot, and 10-minute battery heartbeat across reboots/unplugs.
-- **24/7 Cloud Hosting (Render.com Free Tier + `cron-job.org` Keep-Alive):**
-  - Root `Dockerfile` deploys `google_watcher.py` on Render.com (zero credit card) polling every **60 seconds**, with a built-in `/health` HTTP endpoint (kept awake 24/7 by a free 10-min `cron-job.org` ping), `GOOGLE_SECRETS_JSON` env-var injection, and a 15-minute fresh-boot stale-alert guard so container restarts never re-email old pings.
-  - `.github/workflows/google-watcher.yml` remains available for manual `workflow_dispatch` runs (cron disabled to avoid FCM collisions).
+- **24/7 Cloud Hosting (Microsoft Azure for Students — True Always-On VM):**
+  - Runs `google_watcher.py` as a `systemd` service (`deadphone-watcher.service`) on an Ubuntu 24.04 `Standard_B2ats_v2` VM (free tier eligible, zero credit card, never sleeps), polling every **60 seconds** with persistent `keys/google_state.json`, direct Gmail SMTP (plus optional `EMAIL_WEBHOOK_URL` HTTPS fallback), and `TZ=Asia/Kuala_Lumpur`.
+  - Root `Dockerfile` and manual `.github/workflows/google-watcher.yml` remain available as portable backups.
 - **Apple Find My Dual-Network Support (Ready):**
   - Full Apple Offline Finding (`0x004C`) advertising slot + `omni_watcher.py` implemented and verified over BLE (`ENABLE_APPLE_BEACON 0` until upstream Anisette patches Apple's `-29003` provisioning check).
 
@@ -126,28 +126,23 @@ python cloud-watcher/google_watcher.py
 pio run -d firmware -t upload --upload-port COM8
 ```
 
-### 3. 24/7 Cloud Hosting (Render.com Free Tier — Zero Credit Card)
-1. Create a **New → Web Service** on [render.com](https://render.com), connect this GitHub repo (`main`), pick **Docker** runtime + **Free** instance type (**Singapore** region).
-2. Add Environment Variables:
-   - `GOOGLE_SECRETS_JSON` — contents of `vendor/GoogleFindMyTools/Auth/secrets.json`
-   - `EMAIL_WEBHOOK_URL` — Google Apps Script Web App URL (HTTPS port 443; Render Free Tier blocks outbound SMTP ports 25/465/587)
-   - `EMAIL_WEBHOOK_SECRET` — shared secret token checked by the Apps Script
-   - `ALERT_RECIPIENTS` — comma-separated family email addresses
-   - `POLL_INTERVAL_SECONDS` — `60`
-3. Deploy, then add a free 10-minute ping to `https://<your-service>.onrender.com/health` on [cron-job.org](https://cron-job.org) so Render never sleeps.
+### 3. 24/7 Cloud Hosting (Microsoft Azure for Students — Zero Credit Card, Never Sleeps)
+1. Provision an **Ubuntu 24.04 LTS** `Standard_B2ats_v2` VM (750 hrs/mo free eligible) in an allowed Asia-Pacific region (`Indonesia Central` / `East Asia`).
+2. Upload `cloud-watcher/`, `.env`, and `vendor/GoogleFindMyTools/Auth/secrets.json` via `scp`, clone `ahmednaeem786/GoogleFindMyTools` (`fix/fcm-b64-padding`), install requirements in `.venv`, and run `cloud-watcher/google_watcher.py` under `systemd` (`Restart=always`, `TZ=Asia/Kuala_Lumpur`).
+3. *(Optional Docker backup)* Root `Dockerfile` also supports deploying on any container host using `GOOGLE_SECRETS_JSON`, `EMAIL_WEBHOOK_URL`, `EMAIL_WEBHOOK_SECRET`, `ALERT_RECIPIENTS`, and `POLL_INTERVAL_SECONDS=60`.
 
 ---
 
 ## Roadmap (Prioritized Build Order)
 
-1. **Idle / Stop Broadcasting Toggle + Slide-to-Unlock + Periodic Open Wi-Fi Auto-Retry in `SOS`** — pause BLE from touchscreen without powering off, add a smooth slide-to-unlock lock screen, plus auto-retry open Wi-Fi every 2–3 min while in `SOS`
+1. **Battery `0%` Cutoff Calibration (`3300 → 3500 mV`) + Idle / Stop Broadcasting Toggle + Slide-to-Unlock + Periodic Open Wi-Fi Auto-Retry in `SOS`** — align `0%` with actual ~3.50V board cutoff, pause BLE from touchscreen without powering off, add a smooth slide-to-unlock lock screen, plus auto-retry open Wi-Fi every 2–3 min while in `SOS`
 2. **Lost Keychain Tracker Mode + Native Android Find Hub App (`esptag` Fast Pair port)** — ultra-low-power multi-day tracking mode + optional native Fast Pair so the white box appears directly inside Google's official Android Find Hub app with "Play Sound"
 3. **Emergency Info (ICE) Screen + PIN-Locked Dead-Phone Survival Card** — public emergency contact/QR screen + PIN-locked family numbers, addresses, & critical refs
 4. **Offline 2FA / TOTP Authenticator + USB Auto-Typer** — PIN-locked 6-digit TOTP codes + native USB-OTG keyboard auto-type
 5. **Auto Fall / Impact SOS (`QMI8658` 6-axis IMU @ `0x6B`)** — 15s cancel countdown on hard impact + motion-adaptive BLE interval
 6. **Pocket USB / BLE Macro & Media Controller** — native USB-OTG / BLE HID Stream Deck & Spotify controls
 7. **USB MicroSD Card Reader Mode + Pocket Offline Voice Notes (`ES7210` @ `0x40`)** — mount TF slot over USB-C + record `.wav` voice memos / Wi-Fi Voice Memo SOS
-8. **Always-On Cloud Hosting Fallbacks (ClawCloud Run / Azure for Students / Oracle Always Free)** — true never-sleep 24/7 backups with persistent disk if Render.com + `cron-job.org` (`HEAD`) ever proves unreliable (ClawCloud Run $5/mo free with 180d+ GitHub, Azure for Students $100/yr no card, or Oracle Always Free VPS)
+8. **Oracle Always Free VPS Backup** — secondary forever-free always-on Ubuntu VM option if ever moving off Azure for Students
 9. **Apple Find My Dual-Network Slot** — already coded; flip `ENABLE_APPLE_BEACON 1` once `keys/account.json` is generated / upstream Anisette patches `-29003`
 
 ---
