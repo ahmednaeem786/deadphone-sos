@@ -35,6 +35,7 @@
 // ---------------------------------------------------------------------------
 static constexpr int PIN_BAT_ADC   = 1;
 static constexpr int PIN_BAT_EN    = 2;
+static constexpr int PIN_CHG_STAT  = 3;   // ETA6098 CHG_STAT (active LOW when charging)
 static constexpr int PIN_KEY_OK    = 0;   // KEY_MINUS / BOOT
 static constexpr int PIN_KEY_SOS   = 4;   // KEY_PLUS
 static constexpr int PIN_KEY_PWR   = 5;   // KEY_PWR
@@ -131,14 +132,33 @@ static void stopBle();
 // ---------------------------------------------------------------------------
 // Battery Helper (Waveshare 1.54" 1:2 voltage divider on GPIO 1, calibrated 3500-4180mV)
 // ---------------------------------------------------------------------------
-static int readBatteryPercent() {
+static uint32_t lastBatMvSample   = 0;
+static bool     batRisingFlag     = false;
+
+static uint32_t readBatteryMv() {
   uint32_t rawMv = analogReadMilliVolts(PIN_BAT_ADC);
-  uint32_t batMv = (rawMv < 1500) ? (rawMv * 3) : (rawMv * 2);
-  if (rawMv < 500) return -1;
+  if (rawMv < 500) return 0;
+  return (rawMv < 1500) ? (rawMv * 3) : (rawMv * 2);
+}
+
+static int readBatteryPercent() {
+  uint32_t batMv = readBatteryMv();
+  if (batMv == 0) return -1;
   int pct = map(static_cast<int>(batMv), 3500, 4180, 0, 100);
   if (pct < 0) pct = 0;
   if (pct > 100) pct = 100;
   return pct;
+}
+
+static bool isCharging() {
+  // 1. Hardware ETA6098 CHG_STAT pin (active LOW while charging)
+  if (digitalRead(PIN_CHG_STAT) == LOW) return true;
+  // 2. USB CDC data connection (laptop/PC USB port)
+  if (Serial) return true;
+  // 3. Voltage-rise / float-charge heuristic (wall adapter with no USB data)
+  uint32_t mv = readBatteryMv();
+  if (mv >= 4195 || batRisingFlag) return true;
+  return false;
 }
 
 // ---------------------------------------------------------------------------
@@ -208,10 +228,16 @@ static uint16_t modeDimColor(BeaconMode m) {
 // ---------------------------------------------------------------------------
 // Vector Icons & Top Status Bar
 // ---------------------------------------------------------------------------
-static void drawBatteryIcon(int x, int y, int pct) {
+static void drawLightningBolt(int x, int y, uint16_t col) {
+  // Crisp 9x13 vector lightning bolt (2 filled triangles)
+  tft.fillTriangle(x + 5, y,     x,     y + 7, x + 4, y + 7, col);
+  tft.fillTriangle(x + 3, y + 6, x + 8, y + 6, x + 2, y + 13, col);
+}
+
+static void drawBatteryIcon(int x, int y, int pct, bool charging) {
   // Capsule outline (26x13) + positive terminal nub
-  tft.drawRoundRect(x, y, 26, 13, 3, C_TEXT_DIM);
-  tft.fillRect(x + 26, y + 3, 2, 7, C_TEXT_DIM);
+  tft.drawRoundRect(x, y, 26, 13, 3, charging ? C_IDLE : C_TEXT_DIM);
+  tft.fillRect(x + 26, y + 3, 2, 7, charging ? C_IDLE : C_TEXT_DIM);
 
   uint16_t fillCol = C_OK;
   int fillW = 20;
@@ -219,7 +245,8 @@ static void drawBatteryIcon(int x, int y, int pct) {
     fillCol = C_CYAN;
     fillW = 20;
   } else {
-    if (pct <= 20) fillCol = C_SOS;
+    if (charging) fillCol = C_CYAN;
+    else if (pct <= 20) fillCol = C_SOS;
     else if (pct <= 40) fillCol = C_IDLE;
     fillW = map(pct, 0, 100, 2, 22);
   }
@@ -239,22 +266,27 @@ static void drawStatusHeader() {
   tft.print("DEADPHONE");
   tft.setFont(nullptr);
 
-  // Right: % label + battery capsule
+  // Right: optional lightning bolt + % label + battery capsule
   int pct = readBatteryPercent();
+  bool chg = isCharging();
   char buf[12];
   if (pct >= 0) snprintf(buf, sizeof(buf), "%d%%", pct);
   else snprintf(buf, sizeof(buf), "USB");
 
   tft.setFont(&FreeSans9pt7b);
-  tft.setTextColor(pct >= 0 && pct <= 20 ? C_SOS : C_TEXT_DIM);
+  tft.setTextColor(chg ? C_IDLE : (pct >= 0 && pct <= 20 ? C_SOS : C_TEXT_DIM));
   int16_t x1, y1;
   uint16_t w, h;
   tft.getTextBounds(buf, 0, 20, &x1, &y1, &w, &h);
-  tft.setCursor(200 - static_cast<int>(w), 20);
+  int textX = 200 - static_cast<int>(w);
+  tft.setCursor(textX, 20);
   tft.print(buf);
   tft.setFont(nullptr);
 
-  drawBatteryIcon(205, 9, pct);
+  if (chg) {
+    drawLightningBolt(textX - 12, 9, C_IDLE);
+  }
+  drawBatteryIcon(205, 9, pct, chg);
 }
 
 static void drawRadioIcon(int cx, int cy, BeaconMode mode, uint16_t col) {
@@ -358,10 +390,15 @@ static void drawLockScreen() {
   drawCenteredText(modeLbl, 120, 102, &FreeSansBold18pt7b, C_WHITE);
 
   // Subtitle pill below emblem
-  const char *sub = (currentMode == MODE_SOS)
-                        ? "DUAL BLE +20dBm ACTIVE"
-                        : (currentMode == MODE_OK ? "DUAL BLE +9dBm ACTIVE" : "BROADCASTING PAUSED");
-  drawCenteredText(sub, 120, 158, &FreeSans9pt7b, col);
+  if (isCharging()) {
+    drawLightningBolt(62, 146, C_IDLE);
+    drawCenteredText("CHARGING", 126, 158, &FreeSansBold9pt7b, C_IDLE);
+  } else {
+    const char *sub = (currentMode == MODE_SOS)
+                          ? "DUAL BLE +20dBm ACTIVE"
+                          : (currentMode == MODE_OK ? "DUAL BLE +9dBm ACTIVE" : "BROADCASTING PAUSED");
+    drawCenteredText(sub, 120, 158, &FreeSans9pt7b, col);
+  }
 
   // Slide-to-Unlock pill at bottom
   sliderKnobX = KNOB_MIN_X;
@@ -874,9 +911,11 @@ void setup() {
   pinMode(PIN_LCD_BL, OUTPUT);
   applyBacklight(true);
 
+  pinMode(PIN_CHG_STAT, INPUT_PULLUP);
   pinMode(PIN_KEY_OK, INPUT_PULLUP);
   pinMode(PIN_KEY_SOS, INPUT_PULLUP);
   pinMode(PIN_KEY_PWR, INPUT_PULLUP);
+  lastBatMvSample = readBatteryMv();
 
   Serial.begin(115200);
   delay(400);
@@ -929,8 +968,9 @@ void loop() {
       Serial.println("[LOG] Cleared.");
     } else if (cmd == 'B' || cmd == 'b') {
       uint32_t rawMv = analogReadMilliVolts(PIN_BAT_ADC);
-      Serial.printf("[BAT] raw_gpio1_mv=%lu pct=%d%%\n",
-                    static_cast<unsigned long>(rawMv), readBatteryPercent());
+      Serial.printf("[BAT] raw_gpio1_mv=%lu pct=%d%% chg_gpio3=%d usb=%d charging=%d\n",
+                    static_cast<unsigned long>(rawMv), readBatteryPercent(),
+                    digitalRead(PIN_CHG_STAT), Serial ? 1 : 0, isCharging() ? 1 : 0);
     } else if (cmd == 'R' || cmd == 'r') {
       runSignalRadar();
     } else if (cmd == 'T' || cmd == 't') {
@@ -977,10 +1017,16 @@ void loop() {
     else logEvent("[ALIVE] IDLE / paused");
   }
 
-  // 2. Refresh top header battery every 15s while awake
-  if (screenOn && (millis() - lastBatDraw >= 15000)) {
+  // 2. Refresh top header battery & charging trend every 15s
+  if (millis() - lastBatDraw >= 15000) {
     lastBatDraw = millis();
-    drawStatusHeader();
+    uint32_t curMv = readBatteryMv();
+    if (curMv > 0 && lastBatMvSample > 0) {
+      if (curMv >= lastBatMvSample + 15) batRisingFlag = true;
+      else if (curMv + 15 <= lastBatMvSample) batRisingFlag = false;
+    }
+    if (curMv > 0) lastBatMvSample = curMv;
+    if (screenOn) drawStatusHeader();
   }
 
   // 3. Auto-dim screen (locks automatically when sleeping if slideLockEnabled)
