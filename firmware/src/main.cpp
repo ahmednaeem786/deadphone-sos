@@ -761,7 +761,7 @@ void loop() {
     lastSlotSwitch = millis();
     currentSlot = (currentSlot == SLOT_GOOGLE) ? SLOT_APPLE : SLOT_GOOGLE;
     startBleSlot(currentMode, currentSlot);
-    if (screenOn) drawNetworkBadge();
+    if (screenOn && currentPage == PAGE_BEACON) drawNetworkBadge();
   }
 #endif
 
