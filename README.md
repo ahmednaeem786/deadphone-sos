@@ -147,7 +147,7 @@ pio run -d firmware -t upload --upload-port COM8
 5. **Auto Fall / Impact SOS (`QMI8658` 6-axis IMU @ `0x6B`)** — 15s cancel countdown on hard impact + motion-adaptive BLE interval
 6. **Pocket USB / BLE Macro & Media Controller** — native USB-OTG / BLE HID Stream Deck & Spotify controls
 7. **USB MicroSD Card Reader Mode + Pocket Offline Voice Notes (`ES7210` @ `0x40`)** — mount TF slot over USB-C + record `.wav` voice memos / Wi-Fi Voice Memo SOS
-8. **Oracle Always Free VPS Hosting** — 1-minute 24/7 polling with zero GitHub Actions minute limits
+8. **Always-On Cloud Hosting Fallbacks (ClawCloud Run / Azure for Students / Oracle Always Free)** — true never-sleep 24/7 backups with persistent disk if Render.com + `cron-job.org` (`HEAD`) ever proves unreliable (ClawCloud Run $5/mo free with 180d+ GitHub, Azure for Students $100/yr no card, or Oracle Always Free VPS)
 9. **Apple Find My Dual-Network Slot** — already coded; flip `ENABLE_APPLE_BEACON 1` once `keys/account.json` is generated / upstream Anisette patches `-29003`
 
 ---
