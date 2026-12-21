@@ -10,8 +10,8 @@
 #include <esp_bt.h>
 #include <esp_sleep.h>
 
-// Set to 1 once Apple Find My login (keys/account.json) is active
-#define ENABLE_APPLE_BEACON 0
+// Dual-network BLE: Google Find Hub (0xFEAA) + Apple Find My (0x004C)
+#define ENABLE_APPLE_BEACON 1
 
 // Local gitignored keys
 #include "google_eids.h"
@@ -107,7 +107,7 @@ static int readBatteryPercent() {
   // 1:2 divider gives ~1200-1400mV; 1:1 divider gives ~1650-2100mV
   uint32_t batMv = (rawMv < 1500) ? (rawMv * 3) : (rawMv * 2);
   if (rawMv < 500) return -1;  // USB-only / floating
-  int pct = map(static_cast<int>(batMv), 3300, 4180, 0, 100);
+  int pct = map(static_cast<int>(batMv), 3500, 4180, 0, 100);
   if (pct < 0) pct = 0;
   if (pct > 100) pct = 100;
   return pct;
@@ -664,7 +664,7 @@ static void setMode(BeaconMode newMode, bool tryWifiOnSos = true) {
   drawUi();
 #endif
 
-  logEvent(newMode == MODE_SOS ? "[MODE] SOS ON (20-30ms +20dBm Google BLE)" : "[MODE] OK MODE (100-200ms +9dBm Google BLE)");
+  logEvent(newMode == MODE_SOS ? "[MODE] SOS ON (20-30ms +20dBm Dual Google+Apple BLE)" : "[MODE] OK MODE (100-200ms +9dBm Dual Google+Apple BLE)");
   startBleSlot(currentMode, currentSlot);
 }
 
@@ -715,7 +715,7 @@ void setup() {
 
   // Init internal LittleFS event log (no external SD needed!)
   if (LittleFS.begin(true)) {
-    logEvent("[BOOT] deadphone-sos started (100% Google BLE)");
+    logEvent("[BOOT] deadphone-sos started (Dual Google+Apple BLE)");
   }
 
   // Init built-in BLE stack

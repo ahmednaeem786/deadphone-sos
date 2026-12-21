@@ -29,9 +29,10 @@ When your phone dies or has no service, turn on the box, tap **`OK`** or **`SOS`
 
 ## Implemented Features
 
-- **Google Find Hub (FMDN) BLE Beacon (`100%` airtime):**
-  - Distinct spec-compliant static random BLE MACs and dynamic TX power for **`OK`** (`C2:D1:E2:00:00:01`, `100–200ms`, `+9 dBm`) and **`SOS`** (`C2:D1:E2:00:00:02`, `20–30ms`, max ESP32-S3 TX **`+20 dBm` / 100 mW**) so Android never caches `OK` over `SOS` and `SOS` reaches ~3× farther.
-  - Field-tested with **1–2.5 min** end-to-end crowdsourced `SOS` email delivery.
+- **Dual-Network BLE Beacon (Google Find Hub + Apple Find My, 50/50 5s time-slicing):**
+  - Alternates every 5 seconds between **Google Find Hub (`0xFEAA`)** (`OK` `C2:D1:E2:00:00:01` / `SOS` `C2:D1:E2:00:00:02`) and **Apple Find My (`0x004C`)** (`OK` / `SOS` OpenHaystack keys), catching both passing Android phones and every nearby iPhone/iPad/Mac.
+  - Dynamic TX power scaling: **`OK`** runs at `+9 dBm` (`100–200ms`) for all-day battery life; **`SOS`** boosts to max ESP32-S3 **`+20 dBm` (100 mW)** (`20–30ms`) for ~3× range and strong pocket/wall penetration.
+  - Field-tested with **39s–2.5 min** end-to-end crowdsourced `SOS` email delivery.
 - **Instant Saved + Open Public Wi-Fi SMTP Fallback:**
   - When **`SOS`** is triggered, checks any saved Wi-Fi networks in gitignored `keys/wifi_secrets.h` and up to 3 strongest open public Wi-Fis, verifying real SMTP delivery per network before falling back to BLE.
 - **1.54" 240×240 Color Touch UI (`ST7789` + `CST816`):**
@@ -42,11 +43,10 @@ When your phone dies or has no service, turn on the box, tap **`OK`** or **`SOS`
   - Automatically pauses & resumes BLE advertising around scans and logs snapshots.
 - **Persistent LittleFS Event Log (`/events.log`):**
   - Records every boot, mode change, radar snapshot, and 10-minute battery heartbeat across reboots/unplugs.
-- **24/7 Cloud Hosting (Microsoft Azure for Students — True Always-On VM):**
-  - Runs `google_watcher.py` as a `systemd` service (`deadphone-watcher.service`) on an Ubuntu 24.04 `Standard_B2ats_v2` VM (free tier eligible, zero credit card, never sleeps), polling every **60 seconds** with persistent `keys/google_state.json`, direct Gmail SMTP (plus optional `EMAIL_WEBHOOK_URL` HTTPS fallback), and `TZ=Asia/Kuala_Lumpur`.
+- **24/7 Dual-Network Cloud Hosting (Microsoft Azure for Students — True Always-On VM):**
+  - Runs `google_watcher.py` as a `systemd` service (`deadphone-watcher.service`) on an Ubuntu 24.04 `Standard_B2ats_v2` VM (free tier eligible, zero credit card, never sleeps), polling **Google Find Hub every 60s** and **Apple Find My every 5 minutes** (single gentle batched request via local `christld/macless-haystack` CoreADI container on `127.0.0.1:6176` — no Mac required and Apple-account-safe).
+  - Persistent `keys/google_state.json`, direct Gmail SMTP (plus optional `EMAIL_WEBHOOK_URL` HTTPS fallback), and `TZ=Asia/Kuala_Lumpur`.
   - Root `Dockerfile` and manual `.github/workflows/google-watcher.yml` remain available as portable backups.
-- **Apple Find My Dual-Network Support (Ready):**
-  - Full Apple Offline Finding (`0x004C`) advertising slot + `omni_watcher.py` implemented and verified over BLE (`ENABLE_APPLE_BEACON 0` until upstream Anisette patches Apple's `-29003` provisioning check).
 
 ---
 
@@ -55,7 +55,7 @@ When your phone dies or has no service, turn on the box, tap **`OK`** or **`SOS`
 | Function | GPIO / I2C | Notes |
 | :--- | :--- | :--- |
 | **Battery Latch (`BAT_EN`)** | `GPIO 2` | Held `HIGH` on boot so box stays alive on battery; set `LOW` on 3s Power hold |
-| **Battery ADC (`BAT_ADC`)** | `GPIO 1` | 1:2 voltage divider (`raw_mV * 3` → `3300–4180mV` = `0–100%`) |
+| **Battery ADC (`BAT_ADC`)** | `GPIO 1` | 1:2 voltage divider (`raw_mV * 3` → `3500–4180mV` = `0–100%`) |
 | **Side Buttons** | `GPIO 0` (`OK`), `GPIO 4` (`SOS`), `GPIO 5` (`PWR`) | Active `LOW`; `OK`/`SOS` require `600ms` hold; `PWR` hold `3s` powers off |
 | **ST7789 LCD (SPI)** | `SCLK=38`, `MOSI=39`, `RST=40`, `DC=45`, `CS=21`, `BL=46` | 240×240 IPS, backlight auto-dims to save battery |
 | **CST816 Touch (I2C)** | `SDA=42`, `SCL=41`, `RST=47`, `INT=48` (`0x15`) | 180° rotated (`239 - x`, `239 - y`) |
@@ -135,7 +135,7 @@ pio run -d firmware -t upload --upload-port COM8
 
 ## Roadmap (Prioritized Build Order)
 
-1. **Battery `0%` Cutoff Calibration (`3300 → 3500 mV`) + Idle / Stop Broadcasting Toggle + Slide-to-Unlock + Periodic Open Wi-Fi Auto-Retry in `SOS`** — align `0%` with actual ~3.50V board cutoff, pause BLE from touchscreen without powering off, add a smooth slide-to-unlock lock screen, plus auto-retry open Wi-Fi every 2–3 min while in `SOS`
+1. **Idle / Stop Broadcasting Toggle + Slide-to-Unlock + Periodic Open Wi-Fi Auto-Retry in `SOS`** — pause BLE from touchscreen without powering off, add a smooth slide-to-unlock lock screen, plus auto-retry open Wi-Fi every 2–3 min while in `SOS`
 2. **Lost Keychain Tracker Mode + Native Android Find Hub App (`esptag` Fast Pair port)** — ultra-low-power multi-day tracking mode + optional native Fast Pair so the white box appears directly inside Google's official Android Find Hub app with "Play Sound"
 3. **Emergency Info (ICE) Screen + PIN-Locked Dead-Phone Survival Card** — public emergency contact/QR screen + PIN-locked family numbers, addresses, & critical refs
 4. **Offline 2FA / TOTP Authenticator + USB Auto-Typer** — PIN-locked 6-digit TOTP codes + native USB-OTG keyboard auto-type
@@ -143,7 +143,6 @@ pio run -d firmware -t upload --upload-port COM8
 6. **Pocket USB / BLE Macro & Media Controller** — native USB-OTG / BLE HID Stream Deck & Spotify controls
 7. **USB MicroSD Card Reader Mode + Pocket Offline Voice Notes (`ES7210` @ `0x40`)** — mount TF slot over USB-C + record `.wav` voice memos / Wi-Fi Voice Memo SOS
 8. **Oracle Always Free VPS Backup** — secondary forever-free always-on Ubuntu VM option if ever moving off Azure for Students
-9. **Apple Find My Dual-Network Slot** — already coded; flip `ENABLE_APPLE_BEACON 1` once `keys/account.json` is generated / upstream Anisette patches `-29003`
 
 ---
 

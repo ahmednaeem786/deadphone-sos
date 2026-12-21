@@ -16,6 +16,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import base64
 import hashlib
 import json
 import os
@@ -31,6 +32,13 @@ from pathlib import Path
 
 import requests
 from dotenv import load_dotenv
+
+try:
+    from findmy import KeyPair as AppleKeyPair
+    from findmy.reports import LocationReport as AppleLocationReport
+except ImportError:
+    AppleKeyPair = None
+    AppleLocationReport = None
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 GFMT_DIR = REPO_ROOT / "vendor" / "GoogleFindMyTools"
@@ -218,7 +226,12 @@ def fetch_latest_locations(canonic_id: str, timeout_s: int = 25) -> list[dict]:
     return parsed
 
 
-def format_and_send(label: str, description: str, report: dict) -> None:
+def format_and_send(
+    label: str,
+    description: str,
+    report: dict,
+    source_label: str | None = None,
+) -> None:
     ts = datetime.fromtimestamp(report["timestamp"], tz=timezone.utc).astimezone()
     ts_str = ts.strftime("%Y-%m-%d %H:%M:%S %Z")
 
@@ -239,19 +252,124 @@ def format_and_send(label: str, description: str, report: dict) -> None:
         if label == "SOS"
         else f"🟢 Status Check-In: {label} ({ts_str})"
     )
+    src = source_label or (
+        f"Google Find Hub ({'own phone' if report['is_own'] else 'crowdsourced'})"
+    )
     body = (
         f"Status: {label} — {description}\n"
         f"Time:   {ts_str}\n"
         f"{loc_block}\n"
-        f"Source: Google Find Hub ({'own phone' if report['is_own'] else 'crowdsourced'})\n\n"
+        f"Source: {src}\n\n"
         f"Sent automatically by deadphone-sos."
     )
     send_email(subject, body)
 
 
 REFRESH_INTERVAL_SECONDS = 6 * 3600  # Only re-announce every 6 hours (persisted in state!)
+APPLE_POLL_INTERVAL_SECONDS = int(os.getenv("APPLE_POLL_INTERVAL_SECONDS", "300"))  # Gentle 5m Apple poll!
+APPLE_ENDPOINT_URL = os.getenv("APPLE_ENDPOINT_URL", "http://127.0.0.1:6176").strip()
 STALE_STARTUP_SECONDS = int(os.getenv("STALE_STARTUP_SECONDS", "900"))  # Skip alerts >15m old on fresh boot
 _HEALTH_STATE = {"started_at": int(time.time()), "last_poll_ts": 0, "polls": 0}
+
+
+def load_apple_trackers() -> list[tuple[str, str, object]]:
+    if AppleKeyPair is None or AppleLocationReport is None:
+        return []
+    trackers = []
+    for label, desc, filename in (
+        ("OK", "Phone dead, I'm OK", "keys/OK_devices.json"),
+        ("SOS", "EMERGENCY - NEED HELP", "keys/SOS_devices.json"),
+    ):
+        path = REPO_ROOT / filename
+        if path.exists():
+            try:
+                trackers.append((label, desc, AppleKeyPair.from_json(path)))
+            except Exception as exc:
+                print(f"  [APPLE] Failed loading {filename}: {exc}")
+    return trackers
+
+
+def poll_apple_once(state: dict) -> None:
+    if not APPLE_ENDPOINT_URL:
+        return
+    apple_trackers = load_apple_trackers()
+    if not apple_trackers:
+        return
+
+    now_ts = time.time()
+    last_apple = float(state.get("last_apple_poll_ts", 0))
+    if now_ts - last_apple < APPLE_POLL_INTERVAL_SECONDS:
+        return
+
+    # Record poll attempt immediately so transient errors never trigger rapid retries against Apple
+    state["last_apple_poll_ts"] = int(now_ts)
+    save_state(state)
+
+    key_by_hash = {kp.hashed_adv_key_b64: (label, desc, kp) for label, desc, kp in apple_trackers}
+    try:
+        resp = requests.post(
+            APPLE_ENDPOINT_URL.rstrip("/") + "/",
+            json={"ids": list(key_by_hash.keys()), "days": 1},
+            timeout=30,
+        )
+        resp.raise_for_status()
+        results = resp.json().get("results", [])
+    except Exception as exc:
+        print(f"  [APPLE] Poll error (backing off {APPLE_POLL_INTERVAL_SECONDS}s): {exc}")
+        return
+
+    latest_by_label: dict[str, dict] = {}
+    for entry in results:
+        hid = entry.get("id")
+        if hid not in key_by_hash:
+            continue
+        label, desc, kp = key_by_hash[hid]
+        try:
+            rep = AppleLocationReport(
+                payload=base64.b64decode(entry["payload"]),
+                hashed_adv_key=base64.b64decode(hid),
+            )
+            rep.decrypt(kp)
+            ts_int = int(rep.timestamp.timestamp())
+            cur = latest_by_label.get(label)
+            if cur is None or ts_int > cur["timestamp"]:
+                latest_by_label[label] = {
+                    "label": label,
+                    "description": desc,
+                    "timestamp": ts_int,
+                    "latitude": rep.latitude,
+                    "longitude": rep.longitude,
+                    "accuracy": rep.horizontal_accuracy,
+                    "is_own": False,
+                }
+        except Exception as exc:
+            print(f"  [APPLE/{label}] Decrypt warning: {exc}")
+
+    for label, desc, _ in apple_trackers:
+        latest = latest_by_label.get(label)
+        if not latest:
+            print(f"  [APPLE/{label}] No location reports yet.")
+            continue
+
+        state_key = f"APPLE_{label}"
+        last_ts = int(state.get(state_key, 0))
+        if latest["timestamp"] <= last_ts:
+            dt = datetime.fromtimestamp(latest["timestamp"]).strftime("%Y-%m-%d %H:%M:%S")
+            print(f"  [APPLE/{label}] Same report as before ({dt}).")
+            continue
+
+        age_s = time.time() - latest["timestamp"]
+        if last_ts == 0 and STALE_STARTUP_SECONDS > 0 and age_s > STALE_STARTUP_SECONDS:
+            dt = datetime.fromtimestamp(latest["timestamp"]).strftime("%Y-%m-%d %H:%M:%S")
+            print(f"  [APPLE/{label}] Fresh boot baseline set ({dt}); skipping stale alert.")
+            state[state_key] = latest["timestamp"]
+            save_state(state)
+            continue
+
+        print(f"  [APPLE/{label}] NEW PING! Sending email alert...")
+        format_and_send(label, desc, latest, source_label="Apple Find My (crowdsourced)")
+        state[state_key] = latest["timestamp"]
+        save_state(state)
 
 
 def start_health_server(port: int) -> None:
@@ -329,6 +447,9 @@ def poll_once() -> None:
         format_and_send(label, description, latest)
         state[label] = latest["timestamp"]
         save_state(state)
+
+    # Gentle batched Apple Find My poll (every APPLE_POLL_INTERVAL_SECONDS, default 5 min)
+    poll_apple_once(state)
 
 
 def main() -> None:
