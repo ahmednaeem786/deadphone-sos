@@ -1,5 +1,6 @@
 #include <Arduino.h>
 #include <BLE.h>
+#include <LittleFS.h>
 #include <Preferences.h>
 #include <SPI.h>
 #include <Wire.h>
@@ -7,6 +8,10 @@
 #include <WiFiClientSecure.h>
 #include <Adafruit_GFX.h>
 #include <Adafruit_ST7789.h>
+#include <Fonts/FreeSans9pt7b.h>
+#include <Fonts/FreeSansBold9pt7b.h>
+#include <Fonts/FreeSansBold12pt7b.h>
+#include <Fonts/FreeSansBold18pt7b.h>
 #include <esp_bt.h>
 #include <esp_sleep.h>
 
@@ -48,39 +53,59 @@ static constexpr int PIN_TP_RST    = 47;
 static constexpr int PIN_TP_INT    = 48;
 static constexpr uint8_t CST816_ADDR = 0x15;
 
-// Colors (RGB565)
-static constexpr uint16_t C_BG       = 0x0841;  // Dark charcoal
-static constexpr uint16_t C_HEADER   = 0x18E3;
-static constexpr uint16_t C_OK       = 0x1D66;  // Bright green
-static constexpr uint16_t C_OK_DARK  = 0x0B23;
-static constexpr uint16_t C_SOS      = 0xE8E4;  // Bright red
-static constexpr uint16_t C_SOS_DARK = 0x5800;
-static constexpr uint16_t C_WHITE    = 0xFFFF;
-static constexpr uint16_t C_GRAY     = 0x8C71;
-static constexpr uint16_t C_GOOGLE   = 0x4C7F;  // Blue
-static constexpr uint16_t C_APPLE    = 0xD6BA;  // Silver
-static constexpr uint16_t C_CYAN     = 0x07FF;
-static constexpr uint16_t C_YELLOW   = 0xFFE0;
-static constexpr uint16_t C_BTN_NAV  = 0x2965;
+// ---------------------------------------------------------------------------
+// Tactical Dark-Obsidian Color System (RGB565)
+// ---------------------------------------------------------------------------
+static constexpr uint16_t C_BG         = 0x0021;  // Pitch obsidian (#05070A)
+static constexpr uint16_t C_CARD       = 0x10A4;  // Elevated slate (#121720)
+static constexpr uint16_t C_CARD_DARK  = 0x0862;  // Deep recessed track
+static constexpr uint16_t C_BORDER     = 0x2988;  // Subtle crisp card border
+static constexpr uint16_t C_HEADER     = 0x0883;  // Top status strip
+static constexpr uint16_t C_WHITE      = 0xFFFF;
+static constexpr uint16_t C_TEXT_DIM   = 0x9CD3;  // Muted cool gray
+static constexpr uint16_t C_OK         = 0x16CF;  // Emerald (#10D97C)
+static constexpr uint16_t C_OK_DIM     = 0x09A4;  // Deep emerald tint
+static constexpr uint16_t C_SOS        = 0xF949;  // Crimson (#FF2A4B)
+static constexpr uint16_t C_SOS_DIM    = 0x4863;  // Deep crimson tint
+static constexpr uint16_t C_IDLE       = 0xF4E1;  // Amber (#F59E0B)
+static constexpr uint16_t C_IDLE_DIM   = 0x39A0;  // Deep amber tint
+static constexpr uint16_t C_GOOGLE     = 0x4D1F;  // Google Blue (#4DA3FF)
+static constexpr uint16_t C_APPLE      = 0xE73D;  // Apple Ice Silver (#E2E8F0)
+static constexpr uint16_t C_CYAN       = 0x269D;  // Cyber Cyan (#22D3EE)
 
-enum BeaconMode : uint8_t { MODE_OK = 0, MODE_SOS = 1 };
+enum BeaconMode : uint8_t { MODE_OK = 0, MODE_SOS = 1, MODE_IDLE = 2 };
 enum NetworkSlot : uint8_t { SLOT_GOOGLE = 0, SLOT_APPLE = 1 };
-enum UiPage : uint8_t { PAGE_BEACON = 0, PAGE_RADAR = 1, PAGE_SETTINGS = 2 };
+enum UiPage : uint8_t { PAGE_LOCK = 0, PAGE_BEACON = 1, PAGE_RADAR = 2, PAGE_SETTINGS = 3 };
 
 static BeaconMode  currentMode = MODE_OK;
 static NetworkSlot currentSlot = SLOT_GOOGLE;
 static UiPage      currentPage = PAGE_BEACON;
 static bool        screenOn    = true;
-static unsigned long lastUiTouch = 0;
-static unsigned long lastSlotSwitch = 0;
-static unsigned long lastBatDraw = 0;
-static const unsigned long RADAR_TIMEOUT_MS  = 25000;
-static const unsigned long SLOT_DURATION_MS  = 5000;
+static unsigned long lastUiTouch     = 0;
+static unsigned long lastSlotSwitch  = 0;
+static unsigned long lastBatDraw     = 0;
+static unsigned long lastWifiSosTry  = 0;
+
+static constexpr unsigned long RADAR_TIMEOUT_MS     = 25000;
+static constexpr unsigned long SLOT_DURATION_MS     = 5000;
+static constexpr unsigned long WIFI_SOS_RETRY_MS    = 180000;  // Retry open Wi-Fi every 3 min in SOS
+
+// Slide-to-Unlock track geometry
+static constexpr int SLIDE_X      = 16;
+static constexpr int SLIDE_Y      = 178;
+static constexpr int SLIDE_W      = 208;
+static constexpr int SLIDE_H      = 48;
+static constexpr int KNOB_MIN_X   = SLIDE_X + 4;
+static constexpr int KNOB_MAX_X   = SLIDE_X + SLIDE_W - 44;
+static constexpr int KNOB_SIZE    = 40;
+static int  sliderKnobX           = KNOB_MIN_X;
+static bool sliderDragging        = false;
 
 // Persistent user settings (saved in NVS via Preferences)
 static Preferences prefs;
-static uint8_t lcdBrightnessPct = 35;        // Default 35% (comfortable at night!)
+static uint8_t lcdBrightnessPct   = 35;     // Default 35%
 static unsigned long screenTimeoutMs = 8000; // 5s / 8s / 15s
+static bool slideLockEnabled      = true;   // Slide-to-Unlock on wake
 
 struct RadarStats {
   int bleTotal   = 0;
@@ -99,14 +124,17 @@ static Adafruit_ST7789 tft(&spiLcd, PIN_LCD_CS, PIN_LCD_DC, PIN_LCD_RST);
 static const uint8_t GOOGLE_MAC_OK[6]  = {0x01, 0x00, 0x00, 0xE2, 0xD1, 0xC2};
 static const uint8_t GOOGLE_MAC_SOS[6] = {0x02, 0x00, 0x00, 0xE2, 0xD1, 0xC2};
 
+// Forward declarations
+static void startBleSlot(BeaconMode mode, NetworkSlot slot);
+static void stopBle();
+
 // ---------------------------------------------------------------------------
-// Battery Helper (Waveshare 1.54" uses a 1:2 or 1:3 voltage divider on GPIO 1)
+// Battery Helper (Waveshare 1.54" 1:2 voltage divider on GPIO 1, calibrated 3500-4180mV)
 // ---------------------------------------------------------------------------
 static int readBatteryPercent() {
   uint32_t rawMv = analogReadMilliVolts(PIN_BAT_ADC);
-  // 1:2 divider gives ~1200-1400mV; 1:1 divider gives ~1650-2100mV
   uint32_t batMv = (rawMv < 1500) ? (rawMv * 3) : (rawMv * 2);
-  if (rawMv < 500) return -1;  // USB-only / floating
+  if (rawMv < 500) return -1;
   int pct = map(static_cast<int>(batMv), 3500, 4180, 0, 100);
   if (pct < 0) pct = 0;
   if (pct > 100) pct = 100;
@@ -114,7 +142,7 @@ static int readBatteryPercent() {
 }
 
 // ---------------------------------------------------------------------------
-// CST816 Touch Helper (I2C polling, zero extra libraries)
+// CST816 Touch Helper (I2C polling, 180-deg rotated)
 // ---------------------------------------------------------------------------
 static bool readTouch(int16_t &x, int16_t &y) {
   Wire.beginTransmission(CST816_ADDR);
@@ -129,13 +157,13 @@ static bool readTouch(int16_t &x, int16_t &y) {
   uint8_t yl = Wire.read();
 
   if (fingers == 0 || fingers > 2) return false;
-  x = 239 - (((xh & 0x0F) << 8) | xl);  // Waveshare 1.54" CST816 180° rotation fix
+  x = 239 - (((xh & 0x0F) << 8) | xl);
   y = 239 - (((yh & 0x0F) << 8) | yl);
   return true;
 }
 
 // ---------------------------------------------------------------------------
-// Display UI & PWM Backlight
+// Backlight & Typography Helpers
 // ---------------------------------------------------------------------------
 static void applyBacklight(bool on) {
   if (!on) {
@@ -153,226 +181,379 @@ static void setScreen(bool on) {
   if (on) lastUiTouch = millis();
 }
 
-static void drawStatusHeader() {
-  tft.fillRect(0, 0, 240, 32, C_HEADER);
-  tft.setTextSize(2);
-  tft.setTextColor(C_WHITE);
-  tft.setCursor(10, 9);
-  tft.print("deadphone");
-
-  int pct = readBatteryPercent();
+static void drawCenteredText(const char *text, int cx, int baselineY, const GFXfont *font, uint16_t color) {
+  tft.setFont(font);
   tft.setTextSize(1);
-  tft.setCursor(178, 12);
-  if (pct >= 0) {
-    tft.setTextColor(pct <= 20 ? C_SOS : C_OK);
-    tft.printf("BAT %d%%", pct);
-  } else {
-    tft.setTextColor(C_GRAY);
-    tft.print("USB PWR");
-  }
+  tft.setTextColor(color);
+  int16_t x1, y1;
+  uint16_t w, h;
+  tft.getTextBounds(text, 0, baselineY, &x1, &y1, &w, &h);
+  tft.setCursor(cx - static_cast<int>(w) / 2, baselineY);
+  tft.print(text);
+  tft.setFont(nullptr);
 }
 
-static void drawNetworkBadge() {
-  tft.fillRect(0, 96, 240, 24, C_BG);
-  tft.setTextSize(2);
-#if ENABLE_APPLE_BEACON
-  if (currentSlot == SLOT_GOOGLE) {
-    tft.setTextColor(C_GOOGLE);
-    tft.setCursor(28, 99);
-    tft.print("NET: GOOGLE BLE");
-  } else {
-    tft.setTextColor(C_APPLE);
-    tft.setCursor(34, 99);
-    tft.print("NET: APPLE BLE");
-  }
-#else
-  tft.setTextColor(C_GOOGLE);
-  tft.setCursor(18, 99);
-  tft.print("NET: GOOGLE 100%");
-#endif
+static uint16_t modePrimaryColor(BeaconMode m) {
+  if (m == MODE_SOS) return C_SOS;
+  if (m == MODE_OK)  return C_OK;
+  return C_IDLE;
 }
 
+static uint16_t modeDimColor(BeaconMode m) {
+  if (m == MODE_SOS) return C_SOS_DIM;
+  if (m == MODE_OK)  return C_OK_DIM;
+  return C_IDLE_DIM;
+}
+
+// ---------------------------------------------------------------------------
+// Vector Icons & Top Status Bar
+// ---------------------------------------------------------------------------
+static void drawBatteryIcon(int x, int y, int pct) {
+  // Capsule outline (26x13) + positive terminal nub
+  tft.drawRoundRect(x, y, 26, 13, 3, C_TEXT_DIM);
+  tft.fillRect(x + 26, y + 3, 2, 7, C_TEXT_DIM);
+
+  uint16_t fillCol = C_OK;
+  int fillW = 20;
+  if (pct < 0) {
+    fillCol = C_CYAN;
+    fillW = 20;
+  } else {
+    if (pct <= 20) fillCol = C_SOS;
+    else if (pct <= 40) fillCol = C_IDLE;
+    fillW = map(pct, 0, 100, 2, 22);
+  }
+  tft.fillRoundRect(x + 2, y + 2, fillW, 9, 2, fillCol);
+}
+
+static void drawStatusHeader() {
+  tft.fillRect(0, 0, 240, 30, C_HEADER);
+  tft.drawFastHLine(0, 30, 240, C_BORDER);
+
+  // Left: live mode status dot + brand title
+  tft.fillCircle(14, 15, 4, modePrimaryColor(currentMode));
+  tft.setFont(&FreeSansBold9pt7b);
+  tft.setTextSize(1);
+  tft.setTextColor(C_WHITE);
+  tft.setCursor(24, 20);
+  tft.print("DEADPHONE");
+  tft.setFont(nullptr);
+
+  // Right: % label + battery capsule
+  int pct = readBatteryPercent();
+  char buf[12];
+  if (pct >= 0) snprintf(buf, sizeof(buf), "%d%%", pct);
+  else snprintf(buf, sizeof(buf), "USB");
+
+  tft.setFont(&FreeSans9pt7b);
+  tft.setTextColor(pct >= 0 && pct <= 20 ? C_SOS : C_TEXT_DIM);
+  int16_t x1, y1;
+  uint16_t w, h;
+  tft.getTextBounds(buf, 0, 20, &x1, &y1, &w, &h);
+  tft.setCursor(200 - static_cast<int>(w), 20);
+  tft.print(buf);
+  tft.setFont(nullptr);
+
+  drawBatteryIcon(205, 9, pct);
+}
+
+static void drawRadioIcon(int cx, int cy, BeaconMode mode, uint16_t col) {
+  if (mode == MODE_IDLE) {
+    // Pause icon (two vertical rounded bars)
+    tft.fillRoundRect(cx - 10, cy - 12, 7, 24, 2, col);
+    tft.fillRoundRect(cx + 3,  cy - 12, 7, 24, 2, col);
+    return;
+  }
+  // Concentric broadcast rings + core dot
+  tft.drawCircle(cx, cy, 18, modeDimColor(mode));
+  tft.drawCircle(cx, cy, 12, col);
+  tft.fillCircle(cx, cy, 5, col);
+}
+
+// ---------------------------------------------------------------------------
+// Hero Network Pill (updated every 5s when Google <-> Apple switches)
+// ---------------------------------------------------------------------------
+static void drawNetworkBadge(const char *toast = nullptr) {
+  // Clears & redraws the subtitle strip inside the Hero Card (y = 86..112)
+  tft.fillRect(68, 86, 154, 24, C_CARD);
+
+  if (toast) {
+    tft.setFont(&FreeSans9pt7b);
+    tft.setTextColor(C_CYAN);
+    tft.setCursor(70, 103);
+    tft.print(toast);
+    tft.setFont(nullptr);
+    return;
+  }
+
+  if (currentMode == MODE_IDLE) {
+    tft.fillRoundRect(70, 88, 92, 20, 6, C_IDLE_DIM);
+    tft.setFont(&FreeSansBold9pt7b);
+    tft.setTextColor(C_IDLE);
+    tft.setCursor(78, 103);
+    tft.print("BLE OFF");
+    tft.setFont(nullptr);
+    return;
+  }
+
+  // Network pill (left) + TX power pill (right)
+  bool isGoogle = (currentSlot == SLOT_GOOGLE);
+  uint16_t netCol = isGoogle ? C_GOOGLE : C_APPLE;
+  const char *netTxt = isGoogle ? "GOOGLE" : "APPLE";
+
+  tft.fillRoundRect(70, 88, 82, 20, 6, C_CARD_DARK);
+  tft.drawRoundRect(70, 88, 82, 20, 6, netCol);
+  drawCenteredText(netTxt, 111, 103, &FreeSansBold9pt7b, netCol);
+
+  const char *pwrTxt = (currentMode == MODE_SOS) ? "+20dB" : "+9dB";
+  uint16_t pwrCol = (currentMode == MODE_SOS) ? C_SOS : C_TEXT_DIM;
+  tft.fillRoundRect(158, 88, 60, 20, 6, C_CARD_DARK);
+  drawCenteredText(pwrTxt, 188, 103, &FreeSans9pt7b, pwrCol);
+}
+
+// ---------------------------------------------------------------------------
+// Screen 1: Lock Screen (Interactive Slide-to-Unlock)
+// ---------------------------------------------------------------------------
+static void drawSliderTrack(int knobX) {
+  // Track pill
+  tft.fillRoundRect(SLIDE_X, SLIDE_Y, SLIDE_W, SLIDE_H, 24, C_CARD);
+  tft.drawRoundRect(SLIDE_X, SLIDE_Y, SLIDE_W, SLIDE_H, 24, C_BORDER);
+
+  // Subtle green progress fill behind knob
+  int fillW = (knobX - SLIDE_X) + KNOB_SIZE / 2;
+  if (fillW > 20) {
+    tft.fillRoundRect(SLIDE_X + 2, SLIDE_Y + 2, fillW, SLIDE_H - 4, 22, C_OK_DIM);
+  }
+
+  // Hint text if knob hasn't covered it yet
+  if (knobX < SLIDE_X + 46) {
+    drawCenteredText("SLIDE TO UNLOCK", SLIDE_X + SLIDE_W / 2 + 16, SLIDE_Y + 30, &FreeSans9pt7b, C_TEXT_DIM);
+  }
+
+  // Draggable circular/pill thumb knob
+  uint16_t knobCol = (knobX >= KNOB_MAX_X - 20) ? C_OK : C_WHITE;
+  tft.fillCircle(knobX + KNOB_SIZE / 2, SLIDE_Y + SLIDE_H / 2, KNOB_SIZE / 2, knobCol);
+  // Crisp chevron arrow inside knob
+  int cx = knobX + KNOB_SIZE / 2;
+  int cy = SLIDE_Y + SLIDE_H / 2;
+  tft.drawLine(cx - 4, cy - 6, cx + 3, cy,     C_BG);
+  tft.drawLine(cx - 3, cy - 6, cx + 4, cy,     C_BG);
+  tft.drawLine(cx + 3, cy,     cx - 4, cy + 6, C_BG);
+  tft.drawLine(cx + 4, cy,     cx - 3, cy + 6, C_BG);
+}
+
+static void drawLockScreen() {
+  tft.fillScreen(C_BG);
+  drawStatusHeader();
+
+  uint16_t col = modePrimaryColor(currentMode);
+  uint16_t dim = modeDimColor(currentMode);
+
+  // Central glowing status emblem
+  tft.fillCircle(120, 92, 46, dim);
+  tft.drawCircle(120, 92, 46, col);
+  tft.drawCircle(120, 92, 34, C_BORDER);
+
+  const char *modeLbl = (currentMode == MODE_SOS) ? "SOS" : (currentMode == MODE_OK ? "OK" : "IDLE");
+  drawCenteredText(modeLbl, 120, 102, &FreeSansBold18pt7b, C_WHITE);
+
+  // Subtitle pill below emblem
+  const char *sub = (currentMode == MODE_SOS)
+                        ? "DUAL BLE +20dBm ACTIVE"
+                        : (currentMode == MODE_OK ? "DUAL BLE +9dBm ACTIVE" : "BROADCASTING PAUSED");
+  drawCenteredText(sub, 120, 158, &FreeSans9pt7b, col);
+
+  // Slide-to-Unlock pill at bottom
+  sliderKnobX = KNOB_MIN_X;
+  sliderDragging = false;
+  drawSliderTrack(sliderKnobX);
+}
+
+// ---------------------------------------------------------------------------
+// Screen 2: Main Beacon Dashboard (Tactical 240x240 Watch Face)
+// ---------------------------------------------------------------------------
 static void drawUi(const char *toast = nullptr) {
   tft.fillScreen(C_BG);
   drawStatusHeader();
 
-  // Active Mode Banner
-  uint16_t modeColor = (currentMode == MODE_SOS) ? C_SOS : C_OK;
-  tft.fillRoundRect(16, 42, 208, 46, 10, modeColor);
+  uint16_t col = modePrimaryColor(currentMode);
+
+  // Hero Status Card (y = 38..118)
+  tft.fillRoundRect(12, 38, 216, 80, 14, C_CARD);
+  tft.drawRoundRect(12, 38, 216, 80, 14, col);
+  tft.drawRoundRect(13, 39, 214, 78, 13, col);
+
+  drawRadioIcon(42, 78, currentMode, col);
+
+  tft.setFont(&FreeSansBold18pt7b);
+  tft.setTextSize(1);
   tft.setTextColor(C_WHITE);
-  tft.setTextSize(3);
-  if (currentMode == MODE_SOS) {
-    tft.setCursor(62, 54);
-    tft.print("SOS ON");
-  } else {
-    tft.setCursor(52, 54);
-    tft.print("OK MODE");
+  tft.setCursor(70, 74);
+  if (currentMode == MODE_SOS) tft.print("SOS ON");
+  else if (currentMode == MODE_OK) tft.print("OK ON");
+  else tft.print("PAUSED");
+  tft.setFont(nullptr);
+
+  drawNetworkBadge(toast);
+
+  // 3-Mode Action Row: [ OK ] [ IDLE ] [ SOS ] (y = 126..184)
+  struct ModeBtn { int x; const char *lbl; BeaconMode m; uint16_t activeCol; uint16_t dimCol; };
+  ModeBtn btns[3] = {
+    { 10, "OK",   MODE_OK,   C_OK,   C_OK_DIM   },
+    { 86, "IDLE", MODE_IDLE, C_IDLE, C_IDLE_DIM },
+    {162, "SOS",  MODE_SOS,  C_SOS,  C_SOS_DIM  },
+  };
+
+  for (int i = 0; i < 3; i++) {
+    bool active = (currentMode == btns[i].m);
+    uint16_t bg  = active ? btns[i].activeCol : C_CARD;
+    uint16_t brd = active ? C_WHITE : btns[i].activeCol;
+    uint16_t txt = active ? C_BG : btns[i].activeCol;
+
+    tft.fillRoundRect(btns[i].x, 126, 68, 58, 12, bg);
+    tft.drawRoundRect(btns[i].x, 126, 68, 58, 12, brd);
+    drawCenteredText(btns[i].lbl, btns[i].x + 34, 161, &FreeSansBold12pt7b, txt);
   }
 
-  drawNetworkBadge();
+  // Bottom Navigation Dock: [ RADAR ] | [ SETUP ] (y = 192..232)
+  tft.fillRoundRect(10, 192, 106, 40, 10, C_CARD);
+  tft.drawRoundRect(10, 192, 106, 40, 10, C_CYAN);
+  drawCenteredText("RADAR", 63, 218, &FreeSansBold9pt7b, C_CYAN);
 
-  // Big Touch Buttons (y = 126..190)
-  tft.fillRoundRect(12, 126, 104, 64, 12, currentMode == MODE_OK ? C_OK : C_OK_DARK);
-  tft.fillRoundRect(124, 126, 104, 64, 12, currentMode == MODE_SOS ? C_SOS : C_SOS_DARK);
-
-  tft.setTextColor(C_WHITE);
-  tft.setTextSize(3);
-  tft.setCursor(44, 148);
-  tft.print("OK");
-  tft.setCursor(148, 148);
-  tft.print("SOS");
-
-  // Bottom Navigation Bar: RADAR (left) | SETUP (right)
-  tft.fillRoundRect(12, 198, 104, 34, 10, C_BTN_NAV);
-  tft.drawRoundRect(12, 198, 104, 34, 10, C_CYAN);
-  tft.setTextColor(C_CYAN);
-  tft.setTextSize(2);
-  tft.setCursor(34, 208);
-  tft.print("RADAR");
-
-  tft.fillRoundRect(124, 198, 104, 34, 10, C_BTN_NAV);
-  tft.drawRoundRect(124, 198, 104, 34, 10, C_GRAY);
-  tft.setTextColor(C_WHITE);
-  tft.setCursor(146, 208);
-  tft.print("SETUP");
-
-  if (toast) {
-    tft.fillRect(0, 114, 240, 11, C_BG);
-    tft.setTextSize(1);
-    tft.setTextColor(C_WHITE);
-    tft.setCursor(18, 115);
-    tft.print(toast);
-  }
+  tft.fillRoundRect(124, 192, 106, 40, 10, C_CARD);
+  tft.drawRoundRect(124, 192, 106, 40, 10, C_BORDER);
+  drawCenteredText("SETUP", 177, 218, &FreeSansBold9pt7b, C_WHITE);
 }
 
-static void drawSettingsPage() {
-  tft.fillScreen(C_BG);
-  drawStatusHeader();
-
-  tft.setTextSize(2);
-  tft.setTextColor(C_CYAN);
-  tft.setCursor(68, 40);
-  tft.print("SETTINGS");
-
-  // Brightness bar + controls (y = 70..124)
-  tft.setTextColor(C_WHITE);
-  tft.setCursor(16, 68);
-  tft.printf("Bright: %d%%", lcdBrightnessPct);
-
-  // Progress bar
-  tft.drawRoundRect(16, 90, 208, 14, 4, C_GRAY);
-  int fillW = map(lcdBrightnessPct, 0, 100, 0, 204);
-  tft.fillRoundRect(18, 92, fillW, 10, 3, C_YELLOW);
-
-  // [-] and [+] buttons (y = 110..146)
-  tft.fillRoundRect(16, 110, 96, 36, 8, C_BTN_NAV);
-  tft.drawRoundRect(16, 110, 96, 36, 8, C_WHITE);
-  tft.setTextSize(3);
-  tft.setCursor(55, 117);
-  tft.print("-");
-
-  tft.fillRoundRect(128, 110, 96, 36, 8, C_BTN_NAV);
-  tft.drawRoundRect(128, 110, 96, 36, 8, C_WHITE);
-  tft.setCursor(167, 117);
-  tft.print("+");
-
-  // Screen Timeout cycle button (y = 154..186)
-  tft.fillRoundRect(16, 154, 208, 32, 8, C_BTN_NAV);
-  tft.drawRoundRect(16, 154, 208, 32, 8, C_CYAN);
-  tft.setTextSize(2);
-  tft.setTextColor(C_CYAN);
-  tft.setCursor(30, 163);
-  tft.printf("Auto-Off: %lus", screenTimeoutMs / 1000);
-
-  // BACK button (y = 194..232)
-  tft.fillRoundRect(16, 194, 208, 36, 10, C_BTN_NAV);
-  tft.drawRoundRect(16, 194, 208, 36, 10, C_WHITE);
-  tft.setTextColor(C_WHITE);
-  tft.setCursor(96, 204);
-  tft.print("BACK");
-}
-
+// ---------------------------------------------------------------------------
+// Screen 3: Signal Radar (2x2 Tactical Metric Cards)
+// ---------------------------------------------------------------------------
 static void drawRadarPage(bool scanning) {
   tft.fillScreen(C_BG);
   drawStatusHeader();
 
   if (scanning) {
-    // Minimal radar rings while scanning
-    tft.drawCircle(120, 118, 62, C_OK_DARK);
-    tft.drawCircle(120, 118, 42, C_OK_DARK);
-    tft.drawCircle(120, 118, 22, C_OK);
-    tft.drawLine(58, 118, 182, 118, C_OK_DARK);
-    tft.drawLine(120, 56, 120, 180, C_OK_DARK);
-    tft.fillCircle(120, 118, 4, C_CYAN);
-    tft.setTextSize(2);
-    tft.setTextColor(C_CYAN);
-    tft.setCursor(44, 196);
-    tft.print("SCANNING RF...");
+    tft.drawCircle(120, 118, 62, C_OK_DIM);
+    tft.drawCircle(120, 118, 42, C_OK_DIM);
+    tft.drawCircle(120, 118, 22, C_CYAN);
+    tft.drawLine(58, 118, 182, 118, C_BORDER);
+    tft.drawLine(120, 56, 120, 180, C_BORDER);
+    tft.fillCircle(120, 118, 5, C_CYAN);
+    drawCenteredText("SCANNING RF...", 120, 206, &FreeSansBold12pt7b, C_CYAN);
     return;
   }
 
-  // Coverage rating badge
+  // Coverage rating pill (y = 38..66)
   const char *rating = "LOW";
-  uint16_t ratingColor = C_SOS;
-  if (lastRadar.bleAndroid >= 3 || lastRadar.bleTotal >= 8 || lastRadar.wifiOpen > 0) {
+  uint16_t ratingCol = C_SOS;
+  if (lastRadar.bleAndroid >= 3 || lastRadar.bleApple >= 5 || lastRadar.bleTotal >= 8 || lastRadar.wifiOpen > 0) {
     rating = "STRONG";
-    ratingColor = C_OK;
-  } else if (lastRadar.bleAndroid >= 1 || lastRadar.bleTotal >= 3) {
+    ratingCol = C_OK;
+  } else if (lastRadar.bleAndroid >= 1 || lastRadar.bleApple >= 1 || lastRadar.bleTotal >= 3) {
     rating = "FAIR";
-    ratingColor = C_YELLOW;
+    ratingCol = C_IDLE;
   }
 
-  tft.fillRoundRect(16, 38, 208, 30, 8, ratingColor);
-  tft.setTextSize(2);
-  tft.setTextColor(ratingColor == C_YELLOW ? C_BG : C_WHITE);
-  tft.setCursor(32, 46);
-  tft.printf("RELAY: %s", rating);
+  tft.fillRoundRect(12, 38, 216, 28, 8, ratingCol);
+  char badge[28];
+  snprintf(badge, sizeof(badge), "RELAY: %s", rating);
+  drawCenteredText(badge, 120, 58, &FreeSansBold9pt7b, C_BG);
 
-  // Clean stats rows
-  tft.setTextSize(2);
-  tft.setTextColor(C_CYAN);
-  tft.setCursor(16, 78);
-  tft.printf("BLE Total : %d", lastRadar.bleTotal);
+  // 2x2 Metric Grid (y = 74..184)
+  auto drawCard = [](int x, int y, const char *title, const char *val, uint16_t valCol) {
+    tft.fillRoundRect(x, y, 104, 52, 10, C_CARD);
+    tft.drawRoundRect(x, y, 104, 52, 10, C_BORDER);
+    drawCenteredText(title, x + 52, y + 18, &FreeSans9pt7b, C_TEXT_DIM);
+    drawCenteredText(val,   x + 52, y + 43, &FreeSansBold12pt7b, valCol);
+  };
 
-  tft.setTextColor(C_GOOGLE);
-  tft.setCursor(16, 100);
-  tft.printf("Android/S : %d", lastRadar.bleAndroid);
+  char vBle[16], vRssi[16], vNet[20], vWifi[16];
+  snprintf(vBle,  sizeof(vBle),  "%d", lastRadar.bleTotal);
+  if (lastRadar.bestRssi > -127) snprintf(vRssi, sizeof(vRssi), "%ddB", lastRadar.bestRssi);
+  else snprintf(vRssi, sizeof(vRssi), "--");
+  snprintf(vNet,  sizeof(vNet),  "A:%d  i:%d", lastRadar.bleAndroid, lastRadar.bleApple);
+  snprintf(vWifi, sizeof(vWifi), "%d / %d", lastRadar.wifiOpen, lastRadar.wifiTotal);
 
-  tft.setTextColor(C_APPLE);
-  tft.setCursor(16, 122);
-  tft.printf("Apple/iOS : %d", lastRadar.bleApple);
+  drawCard(12,  74, "BLE TOTAL",  vBle,  C_CYAN);
+  drawCard(124, 74, "BEST RSSI",  vRssi, C_WHITE);
+  drawCard(12, 132, "AND / IOS",  vNet,  C_GOOGLE);
+  drawCard(124,132, "OPEN WIFI",  vWifi, lastRadar.wifiOpen > 0 ? C_OK : C_TEXT_DIM);
 
-  tft.setTextColor(lastRadar.wifiOpen > 0 ? C_OK : C_GRAY);
-  tft.setCursor(16, 144);
-  tft.printf("WiFi Open : %d/%d", lastRadar.wifiOpen, lastRadar.wifiTotal);
+  // Bottom dock: SCAN | BACK
+  tft.fillRoundRect(12, 192, 104, 40, 10, C_CARD);
+  tft.drawRoundRect(12, 192, 104, 40, 10, C_CYAN);
+  drawCenteredText("RESCAN", 64, 218, &FreeSansBold9pt7b, C_CYAN);
 
-  tft.setTextColor(C_GRAY);
-  tft.setCursor(16, 166);
-  if (lastRadar.bestRssi > -127) {
-    tft.printf("Best RSSI : %ddB", lastRadar.bestRssi);
-  } else {
-    tft.print("Best RSSI : --");
-  }
-
-  // Bottom buttons: SCAN (left) | BACK (right)
-  tft.fillRoundRect(12, 194, 104, 38, 10, C_BTN_NAV);
-  tft.drawRoundRect(12, 194, 104, 38, 10, C_CYAN);
-  tft.setTextColor(C_CYAN);
-  tft.setTextSize(2);
-  tft.setCursor(40, 206);
-  tft.print("SCAN");
-
-  tft.fillRoundRect(124, 194, 104, 38, 10, C_BTN_NAV);
-  tft.drawRoundRect(124, 194, 104, 38, 10, C_WHITE);
-  tft.setTextColor(C_WHITE);
-  tft.setCursor(152, 206);
-  tft.print("BACK");
+  tft.fillRoundRect(124, 192, 104, 40, 10, C_CARD);
+  tft.drawRoundRect(124, 192, 104, 40, 10, C_WHITE);
+  drawCenteredText("BACK", 176, 218, &FreeSansBold9pt7b, C_WHITE);
 }
 
 // ---------------------------------------------------------------------------
-// Dual-Network BLE Advertising (Google Find Hub + Apple Find My)
+// Screen 4: Settings Page (Brightness, Auto-Off, Slide-Lock)
 // ---------------------------------------------------------------------------
+static void drawSettingsPage() {
+  tft.fillScreen(C_BG);
+  drawStatusHeader();
+
+  // Brightness card (y = 38..118)
+  tft.fillRoundRect(12, 38, 216, 78, 12, C_CARD);
+  tft.drawRoundRect(12, 38, 216, 78, 12, C_BORDER);
+
+  char bLbl[24];
+  snprintf(bLbl, sizeof(bLbl), "Brightness: %d%%", lcdBrightnessPct);
+  drawCenteredText(bLbl, 120, 58, &FreeSansBold9pt7b, C_WHITE);
+
+  // Progress bar
+  tft.fillRoundRect(22, 66, 196, 10, 5, C_CARD_DARK);
+  int fillW = map(lcdBrightnessPct, 0, 100, 8, 196);
+  tft.fillRoundRect(22, 66, fillW, 10, 5, C_IDLE);
+
+  // [-] and [+] buttons (y = 82..110)
+  tft.fillRoundRect(22, 82, 92, 28, 8, C_CARD_DARK);
+  tft.drawRoundRect(22, 82, 92, 28, 8, C_BORDER);
+  drawCenteredText("-", 68, 102, &FreeSansBold12pt7b, C_WHITE);
+
+  tft.fillRoundRect(126, 82, 92, 28, 8, C_CARD_DARK);
+  tft.drawRoundRect(126, 82, 92, 28, 8, C_BORDER);
+  drawCenteredText("+", 172, 102, &FreeSansBold12pt7b, C_WHITE);
+
+  // Auto-Off toggle pill (y = 124..154)
+  char tLbl[28];
+  snprintf(tLbl, sizeof(tLbl), "Auto-Off: %lus", screenTimeoutMs / 1000);
+  tft.fillRoundRect(12, 124, 216, 30, 8, C_CARD);
+  tft.drawRoundRect(12, 124, 216, 30, 8, C_CYAN);
+  drawCenteredText(tLbl, 120, 145, &FreeSansBold9pt7b, C_CYAN);
+
+  // Slide-Lock toggle pill (y = 160..190)
+  char lLbl[28];
+  snprintf(lLbl, sizeof(lLbl), "Slide Lock: %s", slideLockEnabled ? "ON" : "OFF");
+  uint16_t lCol = slideLockEnabled ? C_OK : C_TEXT_DIM;
+  tft.fillRoundRect(12, 160, 216, 30, 8, C_CARD);
+  tft.drawRoundRect(12, 160, 216, 30, 8, lCol);
+  drawCenteredText(lLbl, 120, 181, &FreeSansBold9pt7b, lCol);
+
+  // BACK button (y = 198..234)
+  tft.fillRoundRect(12, 198, 216, 36, 10, C_CARD);
+  tft.drawRoundRect(12, 198, 216, 36, 10, C_WHITE);
+  drawCenteredText("BACK", 120, 222, &FreeSansBold9pt7b, C_WHITE);
+}
+
+// ---------------------------------------------------------------------------
+// Dual-Network BLE Advertising (Google Find Hub + Apple Find My) & IDLE Stop
+// ---------------------------------------------------------------------------
+static void stopBle() {
+  BLEAdvertising adv = BLE.getAdvertising();
+  adv.stop();
+  Serial.println("[BLE] PAUSED / IDLE (radio silent)");
+}
+
 static void startBleSlot(BeaconMode mode, NetworkSlot slot) {
+  if (mode == MODE_IDLE) {
+    stopBle();
+    return;
+  }
+
   BLEAdvertising adv = BLE.getAdvertising();
   adv.stop();
   delay(35);
@@ -392,10 +573,6 @@ static void startBleSlot(BeaconMode mode, NetworkSlot slot) {
     advData.setFlags(BLEAdvFlag::GeneralDisc | BLEAdvFlag::BrEdrNotSupported);
     advData.setServiceData(BLEUUID(static_cast<uint16_t>(0xFEAA)), svcData, sizeof(svcData));
   } else {
-    // Apple Offline Finding (Find My / OpenHaystack)
-    // Adv key = 28 bytes:
-    //   MAC = [adv_key[0] | 0xC0, adv_key[1..5]] (LSB-first for BTAddress)
-    //   Mfg = 0x4C 0x00 0x12 0x19 0x00 [adv_key[6..27]] [adv_key[0] >> 6] 0x00
     const uint8_t *key = (mode == MODE_SOS) ? SOS_ADV_KEY : OK_ADV_KEY;
     macLsb[5] = static_cast<uint8_t>(key[0] | 0xC0);
     macLsb[4] = key[1];
@@ -429,7 +606,7 @@ static void startBleSlot(BeaconMode mode, NetworkSlot slot) {
   adv.setScanResponse(false);
   adv.setType(BLEAdvType::NonConnectable);
   if (mode == MODE_SOS) {
-    adv.setInterval(20, 30);    // BLE spec minimum for fastest passerby pickup!
+    adv.setInterval(20, 30);    // BLE spec minimum for fastest passerby pickup
   } else {
     adv.setInterval(100, 200);  // Battery-friendly for OK
   }
@@ -444,7 +621,7 @@ static void startBleSlot(BeaconMode mode, NetworkSlot slot) {
 }
 
 // ---------------------------------------------------------------------------
-// Optional Instant Wi-Fi SOS Fallback (active when keys/wifi_secrets.h exists)
+// Optional Instant + Periodic Wi-Fi SOS Fallback
 // ---------------------------------------------------------------------------
 #if HAS_WIFI_SECRETS
 static bool smtpReadLine(WiFiClientSecure &cli, const char *expect) {
@@ -503,7 +680,7 @@ static bool trySmtpOverCurrentWifi(const char *ssidLabel) {
              "INSTANT SOS triggered on Waveshare ESP32-S3!\r\n"
              "Wi-Fi SSID: %s\r\nRSSI: %d dBm\r\n"
              "Battery: %d%%\r\n"
-             "Continuing Google Find Hub BLE beacon fallback now.\r\n.\r\n",
+             "Continuing Dual Google+Apple BLE beacon now.\r\n.\r\n",
              WIFI_SMTP_USER, WIFI_ALERT_TO, ssidLabel, WiFi.RSSI(), readBatteryPercent());
   ok = ok && smtpReadLine(cli, "250");
   cli.println("QUIT");
@@ -515,23 +692,19 @@ static bool sendInstantWifiSos() {
   Serial.println("[WIFI] Trying saved & open Wi-Fi for instant SOS...");
   WiFi.mode(WIFI_STA);
 
-  // 1. Try any saved Wi-Fi networks first (per-network SMTP verify + fallback)
   for (size_t i = 0; i < sizeof(SAVED_WIFIS) / sizeof(SAVED_WIFIS[0]); i++) {
     WiFi.begin(SAVED_WIFIS[i].ssid, SAVED_WIFIS[i].password);
     unsigned long t = millis();
     while (WiFi.status() != WL_CONNECTED && millis() - t < 4000) delay(100);
     if (WiFi.status() == WL_CONNECTED) {
-      Serial.printf("[WIFI] Connected saved '%s', sending SMTP...\n", SAVED_WIFIS[i].ssid);
       bool sent = trySmtpOverCurrentWifi(SAVED_WIFIS[i].ssid);
       WiFi.disconnect(true);
       if (sent) { WiFi.mode(WIFI_OFF); return true; }
-      Serial.printf("[WIFI] '%s' had no usable SMTP, trying next...\n", SAVED_WIFIS[i].ssid);
     } else {
       WiFi.disconnect(true);
     }
   }
 
-  // 2. Scan and try up to 3 strongest OPEN public Wi-Fi networks
   int n = WiFi.scanNetworks(/*async=*/false, /*show_hidden=*/false);
   int tried = 0;
   for (int i = 0; i < n && tried < 3; i++) {
@@ -551,7 +724,6 @@ static bool sendInstantWifiSos() {
         WiFi.mode(WIFI_OFF);
         return true;
       }
-      Serial.printf("[WIFI] Open '%s' blocked SMTP / captive portal, trying next...\n", ssid.c_str());
     } else {
       WiFi.disconnect(true);
     }
@@ -563,9 +735,9 @@ static bool sendInstantWifiSos() {
 }
 #endif
 
-#include <LittleFS.h>
-
-// Persistent event logger (survives battery unplug/reboot; send 'L' on Serial to dump)
+// ---------------------------------------------------------------------------
+// Persistent LittleFS Event Logger
+// ---------------------------------------------------------------------------
 static void logEvent(const char *msg) {
   Serial.println(msg);
   File f = LittleFS.open("/events.log", FILE_APPEND);
@@ -586,12 +758,15 @@ static void dumpEventLog() {
   }
   Serial.println("=== EVENT LOG END ===");
 }
+
+// ---------------------------------------------------------------------------
+// Live Signal Radar
+// ---------------------------------------------------------------------------
 static void runSignalRadar() {
   currentPage = PAGE_RADAR;
   setScreen(true);
   drawRadarPage(true);
 
-  // Pause our beacon briefly so the radio can scan cleanly
   BLEAdvertising adv = BLE.getAdvertising();
   adv.stop();
   delay(40);
@@ -617,10 +792,11 @@ static void runSignalRadar() {
   }
   scan.clearResults();
 
-  // Immediately resume our Google Find Hub beacon!
-  startBleSlot(currentMode, currentSlot);
+  // Resume beacon if not IDLE
+  if (currentMode != MODE_IDLE) {
+    startBleSlot(currentMode, currentSlot);
+  }
 
-  // Quick Wi-Fi scan for total & open APs
   WiFi.mode(WIFI_STA);
   WiFi.disconnect(true);
   int wn = WiFi.scanNetworks(/*async=*/false, /*show_hidden=*/false);
@@ -637,7 +813,7 @@ static void runSignalRadar() {
   drawRadarPage(false);
   lastUiTouch = millis();
 
-  char summary[96];
+  char summary[112];
   snprintf(summary, sizeof(summary),
            "[RADAR] BLE=%d (Android=%d Apple=%d) WiFi=%d/%d open Best=%ddBm",
            st.bleTotal, st.bleAndroid, st.bleApple,
@@ -645,26 +821,41 @@ static void runSignalRadar() {
   logEvent(summary);
 }
 
+// ---------------------------------------------------------------------------
+// Mode Switcher (OK / SOS / IDLE)
+// ---------------------------------------------------------------------------
 static void setMode(BeaconMode newMode, bool tryWifiOnSos = true) {
   currentMode = newMode;
   currentSlot = SLOT_GOOGLE;
   lastSlotSwitch = millis();
+  if (newMode == MODE_SOS) lastWifiSosTry = millis();
   setScreen(true);
 
 #if HAS_WIFI_SECRETS
   if (newMode == MODE_SOS && tryWifiOnSos) {
-    drawUi("Trying Wi-Fi SOS...");
+    if (currentPage == PAGE_BEACON) drawUi("Checking Wi-Fi...");
     bool sent = sendInstantWifiSos();
-    drawUi(sent ? "Wi-Fi SOS SENT!" : "No Wi-Fi -> BLE active");
+    if (sent) logEvent("[WIFI] Instant SOS email SENT!");
+    if (currentPage == PAGE_BEACON) drawUi(sent ? "Wi-Fi SOS SENT!" : nullptr);
+    else if (currentPage == PAGE_LOCK) drawLockScreen();
   } else {
-    drawUi();
+    if (currentPage == PAGE_BEACON) drawUi();
+    else if (currentPage == PAGE_LOCK) drawLockScreen();
   }
 #else
   (void)tryWifiOnSos;
-  drawUi();
+  if (currentPage == PAGE_BEACON) drawUi();
+  else if (currentPage == PAGE_LOCK) drawLockScreen();
 #endif
 
-  logEvent(newMode == MODE_SOS ? "[MODE] SOS ON (20-30ms +20dBm Dual Google+Apple BLE)" : "[MODE] OK MODE (100-200ms +9dBm Dual Google+Apple BLE)");
+  if (newMode == MODE_SOS) {
+    logEvent("[MODE] SOS ON (20-30ms +20dBm Dual Google+Apple BLE)");
+  } else if (newMode == MODE_OK) {
+    logEvent("[MODE] OK MODE (100-200ms +9dBm Dual Google+Apple BLE)");
+  } else {
+    logEvent("[MODE] IDLE / PAUSED (BLE stopped)");
+  }
+
   startBleSlot(currentMode, currentSlot);
 }
 
@@ -675,10 +866,10 @@ void setup() {
   pinMode(PIN_BAT_EN, OUTPUT);
   digitalWrite(PIN_BAT_EN, HIGH);
 
-  // Load saved brightness & screen timeout from NVS
   prefs.begin("deadphone", false);
   lcdBrightnessPct = prefs.getUChar("bright", 35);
   screenTimeoutMs  = prefs.getULong("timeout", 8000);
+  slideLockEnabled = prefs.getBool("slidelock", true);
 
   pinMode(PIN_LCD_BL, OUTPUT);
   applyBacklight(true);
@@ -689,12 +880,11 @@ void setup() {
 
   Serial.begin(115200);
   delay(400);
-  Serial.println("\n=== deadphone-sos Layer 2 (Dual Google+Apple BLE + Touch UI) ===");
+  Serial.println("\n=== deadphone-sos v2 (Dual Google+Apple BLE + Tactical UI + Slide-Lock + IDLE) ===");
 
-  // Lower CPU clock slightly (160MHz keeps ST7789 + Touch snappy & saves power)
   setCpuFrequencyMhz(160);
 
-  // Reset & Init CST816 Touch over I2C (SDA=42, SCL=41, RST=47, INT=48)
+  // Reset & Init CST816 Touch (SDA=42, SCL=41, RST=47, INT=48)
   pinMode(PIN_TP_INT, INPUT_PULLUP);
   pinMode(PIN_TP_RST, OUTPUT);
   digitalWrite(PIN_TP_RST, LOW);
@@ -713,23 +903,23 @@ void setup() {
   tft.init(240, 240);
   tft.setRotation(0);
 
-  // Init internal LittleFS event log (no external SD needed!)
   if (LittleFS.begin(true)) {
-    logEvent("[BOOT] deadphone-sos started (Dual Google+Apple BLE)");
+    logEvent("[BOOT] deadphone-sos v2 started (Dual Google+Apple BLE)");
   }
 
-  // Init built-in BLE stack
   BLE.begin("");
   delay(200);
   esp_ble_tx_power_set(ESP_BLE_PWR_TYPE_ADV, ESP_PWR_LVL_P9);
 
+  // Boot unlocked into dashboard so user can immediately interact
+  currentPage = PAGE_BEACON;
   setMode(MODE_OK, false);
 }
 
 void loop() {
   static unsigned long pwrPressStart = 0;
 
-  // Serial commands: 'L' = dump log, 'C' = clear, 'B' = raw battery, 'R' = run radar
+  // Serial commands: L=dump log, C=clear, B=raw BAT, R=radar, T=I2C scan
   if (Serial.available()) {
     char cmd = static_cast<char>(Serial.read());
     if (cmd == 'L' || cmd == 'l') {
@@ -756,8 +946,8 @@ void loop() {
   }
 
 #if ENABLE_APPLE_BEACON
-  // 1. Alternate Google Find Hub <-> Apple Find My every SLOT_DURATION_MS
-  if (millis() - lastSlotSwitch >= SLOT_DURATION_MS) {
+  // 1. Alternate Google Find Hub <-> Apple Find My every 5s (when not IDLE)
+  if (currentMode != MODE_IDLE && (millis() - lastSlotSwitch >= SLOT_DURATION_MS)) {
     lastSlotSwitch = millis();
     currentSlot = (currentSlot == SLOT_GOOGLE) ? SLOT_APPLE : SLOT_GOOGLE;
     startBleSlot(currentMode, currentSlot);
@@ -765,42 +955,89 @@ void loop() {
   }
 #endif
 
-  // Periodic battery log every 10 minutes
+#if HAS_WIFI_SECRETS
+  // 1b. Periodic Open Wi-Fi Auto-Retry every 3 minutes while in SOS mode
+  if (currentMode == MODE_SOS && (millis() - lastWifiSosTry >= WIFI_SOS_RETRY_MS)) {
+    lastWifiSosTry = millis();
+    bool sent = sendInstantWifiSos();
+    if (sent) {
+      logEvent("[WIFI] Periodic SOS email SENT!");
+      if (screenOn && currentPage == PAGE_BEACON) drawNetworkBadge("Wi-Fi SOS SENT!");
+    }
+    startBleSlot(currentMode, currentSlot);
+  }
+#endif
+
+  // Periodic battery heartbeat log every 10 minutes
   static unsigned long lastLogBeat = 0;
   if (millis() - lastLogBeat >= 600000) {
     lastLogBeat = millis();
-    logEvent(currentMode == MODE_SOS ? "[ALIVE] SOS broadcasting" : "[ALIVE] OK broadcasting");
+    if (currentMode == MODE_SOS) logEvent("[ALIVE] SOS broadcasting");
+    else if (currentMode == MODE_OK) logEvent("[ALIVE] OK broadcasting");
+    else logEvent("[ALIVE] IDLE / paused");
   }
 
-  // 2. Refresh battery indicator every 15s while screen is awake
+  // 2. Refresh top header battery every 15s while awake
   if (screenOn && (millis() - lastBatDraw >= 15000)) {
     lastBatDraw = millis();
     drawStatusHeader();
   }
 
-  // 3. Auto-dim screen to save battery (longer timeout on Radar/Settings pages)
-  unsigned long timeout = (currentPage == PAGE_BEACON) ? screenTimeoutMs : RADAR_TIMEOUT_MS;
+  // 3. Auto-dim screen (locks automatically when sleeping if slideLockEnabled)
+  unsigned long timeout = (currentPage == PAGE_BEACON || currentPage == PAGE_LOCK)
+                              ? screenTimeoutMs
+                              : RADAR_TIMEOUT_MS;
   if (screenOn && (millis() - lastUiTouch >= timeout)) {
-    currentPage = PAGE_BEACON;
+    currentPage = slideLockEnabled ? PAGE_LOCK : PAGE_BEACON;
+    sliderDragging = false;
     setScreen(false);
   }
 
-  // 4. Touch input (CST816) — ONLY active while screen is awake (Power button wakes!)
-  // Prevents accidental pocket / keychain wakes and taps completely.
+  // 4. Touch Input (ONLY active while screen is awake — Power button wakes!)
   int16_t tx = 0, ty = 0;
-  if (screenOn && readTouch(tx, ty)) {
-    if (currentPage == PAGE_BEACON) {
-      lastUiTouch = millis();
-      if (ty >= 122 && ty <= 192) {
-        if (tx < 120) {
+  bool touching = screenOn && readTouch(tx, ty);
+
+  if (touching) {
+    lastUiTouch = millis();
+
+    if (currentPage == PAGE_LOCK) {
+      // Interactive Slide-to-Unlock drag handling
+      if (ty >= SLIDE_Y - 14 && ty <= SLIDE_Y + SLIDE_H + 14) {
+        if (!sliderDragging && tx <= sliderKnobX + KNOB_SIZE + 20) {
+          sliderDragging = true;
+        }
+        if (sliderDragging) {
+          int targetX = tx - KNOB_SIZE / 2;
+          if (targetX < KNOB_MIN_X) targetX = KNOB_MIN_X;
+          if (targetX > KNOB_MAX_X) targetX = KNOB_MAX_X;
+          if (abs(targetX - sliderKnobX) >= 4) {
+            sliderKnobX = targetX;
+            drawSliderTrack(sliderKnobX);
+          }
+          // Unlock threshold (75% across track)
+          if (sliderKnobX >= KNOB_MAX_X - 24) {
+            Serial.println("[TOUCH] UNLOCKED via slide!");
+            sliderDragging = false;
+            currentPage = PAGE_BEACON;
+            drawUi();
+            delay(260);
+          }
+        }
+      }
+    } else if (currentPage == PAGE_BEACON) {
+      if (ty >= 122 && ty <= 188) {
+        if (tx < 82) {
           Serial.println("[TOUCH] OK");
           setMode(MODE_OK, false);
+        } else if (tx < 158) {
+          Serial.println("[TOUCH] IDLE");
+          setMode(MODE_IDLE, false);
         } else {
           Serial.println("[TOUCH] SOS");
           setMode(MODE_SOS, true);
         }
-        delay(300);
-      } else if (ty > 192) {
+        delay(280);
+      } else if (ty > 188) {
         if (tx < 120) {
           Serial.println("[TOUCH] SIGNAL RADAR");
           runSignalRadar();
@@ -809,11 +1046,10 @@ void loop() {
           currentPage = PAGE_SETTINGS;
           drawSettingsPage();
         }
-        delay(300);
+        delay(280);
       }
     } else if (currentPage == PAGE_RADAR) {
-      lastUiTouch = millis();
-      if (ty >= 190) {
+      if (ty >= 188) {
         if (tx < 120) {
           Serial.println("[TOUCH] RADAR RESCAN");
           runSignalRadar();
@@ -822,11 +1058,10 @@ void loop() {
           currentPage = PAGE_BEACON;
           drawUi();
         }
-        delay(300);
+        delay(280);
       }
     } else if (currentPage == PAGE_SETTINGS) {
-      lastUiTouch = millis();
-      if (ty >= 106 && ty <= 150) {
+      if (ty >= 76 && ty <= 116) {
         if (tx < 120) {
           lcdBrightnessPct = (lcdBrightnessPct > 15) ? (lcdBrightnessPct - 15) : 10;
         } else {
@@ -836,22 +1071,32 @@ void loop() {
         applyBacklight(true);
         drawSettingsPage();
         delay(220);
-      } else if (ty >= 152 && ty <= 188) {
+      } else if (ty >= 122 && ty <= 156) {
         if (screenTimeoutMs == 5000) screenTimeoutMs = 8000;
         else if (screenTimeoutMs == 8000) screenTimeoutMs = 15000;
         else screenTimeoutMs = 5000;
         prefs.putULong("timeout", screenTimeoutMs);
         drawSettingsPage();
         delay(260);
-      } else if (ty > 190) {
+      } else if (ty >= 158 && ty <= 192) {
+        slideLockEnabled = !slideLockEnabled;
+        prefs.putBool("slidelock", slideLockEnabled);
+        drawSettingsPage();
+        delay(260);
+      } else if (ty > 194) {
         currentPage = PAGE_BEACON;
         drawUi();
         delay(260);
       }
     }
+  } else if (sliderDragging && currentPage == PAGE_LOCK) {
+    // Finger lifted before threshold -> snap knob back cleanly
+    sliderDragging = false;
+    sliderKnobX = KNOB_MIN_X;
+    drawSliderTrack(sliderKnobX);
   }
 
-  // 5. Physical Side Buttons (require 600ms hold to prevent accidental pocket bumps!)
+  // 5. Physical Side Buttons (600ms hold prevents pocket bumps; works even while locked!)
   static unsigned long okHoldStart = 0;
   static unsigned long sosHoldStart = 0;
 
@@ -885,10 +1130,7 @@ void loop() {
     } else if (millis() - pwrPressStart >= 3000) {
       Serial.println("[BTN] Powering off...");
       tft.fillScreen(C_BG);
-      tft.setTextColor(C_WHITE);
-      tft.setTextSize(2);
-      tft.setCursor(45, 110);
-      tft.print("POWERING OFF");
+      drawCenteredText("POWERING OFF", 120, 126, &FreeSansBold12pt7b, C_WHITE);
       delay(600);
       applyBacklight(false);
       digitalWrite(PIN_BAT_EN, LOW);
@@ -897,8 +1139,15 @@ void loop() {
     }
   } else if (pwrPressStart != 0) {
     if (millis() - pwrPressStart > 50 && millis() - pwrPressStart < 1500) {
-      setScreen(!screenOn);
-      if (screenOn) drawUi();
+      if (screenOn) {
+        currentPage = slideLockEnabled ? PAGE_LOCK : PAGE_BEACON;
+        setScreen(false);
+      } else {
+        currentPage = slideLockEnabled ? PAGE_LOCK : PAGE_BEACON;
+        setScreen(true);
+        if (currentPage == PAGE_LOCK) drawLockScreen();
+        else drawUi();
+      }
     }
     pwrPressStart = 0;
   }
