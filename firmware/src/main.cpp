@@ -151,7 +151,13 @@ static char          pinEntry[5]     = "";
 static uint8_t       pinLen          = 0;
 static bool          pinErrorFlash   = false;
 static size_t        totpIdx         = 0;
+static bool          totpUnlocked    = false;
 static unsigned long lastTotpDraw    = 0;
+static int           tileIndex       = 0;  // 0=Beacon, 1=Spotify, 2=ICE, 3=Radar, 4=2FA, 5=Settings
+static constexpr int TILE_COUNT      = 6;
+static const UiPage  TILE_PAGES[TILE_COUNT] = {
+  PAGE_BEACON, PAGE_SPOTIFY, PAGE_ICE, PAGE_RADAR, PAGE_TOTP, PAGE_SETTINGS
+};
 static bool        screenOn    = true;
 static unsigned long lastUiTouch     = 0;
 static unsigned long lastSlotSwitch  = 0;
@@ -394,17 +400,30 @@ static void drawRadioIcon(int cx, int cy, BeaconMode mode, uint16_t col) {
   tft.fillCircle(cx, cy, 5, col);
 }
 
+static void drawTileDots(int activeIdx, uint16_t activeCol) {
+  // Galaxy Watch-style bottom page indicator (y = 232..237)
+  int startX = 76;
+  for (int i = 0; i < TILE_COUNT; i++) {
+    int cx = startX + i * 17;
+    if (i == activeIdx) {
+      tft.fillRoundRect(cx - 6, 231, 13, 5, 2, activeCol);
+    } else {
+      tft.fillCircle(cx, 233, 2, C_BORDER);
+    }
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Hero Network Pill (updated every 5s when Google <-> Apple switches)
 // ---------------------------------------------------------------------------
 static void drawNetworkBadge(const char *toast = nullptr, bool flush = false) {
-  // Clears & redraws the subtitle strip inside the Hero Card (y = 86..112)
-  tft.fillRect(68, 86, 154, 24, C_CARD);
+  // Clears & redraws the subtitle strip inside the Hero Card (y = 70..94)
+  tft.fillRect(64, 70, 160, 22, C_CARD);
 
   if (toast) {
     tft.setFont(&FreeSans9pt7b);
     tft.setTextColor(C_CYAN);
-    tft.setCursor(70, 103);
+    tft.setCursor(66, 86);
     tft.print(toast);
     tft.setFont(nullptr);
     if (flush) flushDisplay();
@@ -412,10 +431,10 @@ static void drawNetworkBadge(const char *toast = nullptr, bool flush = false) {
   }
 
   if (currentMode == MODE_IDLE) {
-    tft.fillRoundRect(70, 88, 92, 20, 6, C_IDLE_DIM);
+    tft.fillRoundRect(66, 72, 92, 19, 6, C_IDLE_DIM);
     tft.setFont(&FreeSansBold9pt7b);
     tft.setTextColor(C_IDLE);
-    tft.setCursor(78, 103);
+    tft.setCursor(74, 86);
     tft.print("BLE OFF");
     tft.setFont(nullptr);
     if (flush) flushDisplay();
@@ -427,14 +446,14 @@ static void drawNetworkBadge(const char *toast = nullptr, bool flush = false) {
   uint16_t netCol = isGoogle ? C_GOOGLE : C_APPLE;
   const char *netTxt = isGoogle ? "GOOGLE" : "APPLE";
 
-  tft.fillRoundRect(70, 88, 82, 20, 6, C_CARD_DARK);
-  tft.drawRoundRect(70, 88, 82, 20, 6, netCol);
-  drawCenteredText(netTxt, 111, 103, &FreeSansBold9pt7b, netCol);
+  tft.fillRoundRect(66, 72, 82, 19, 6, C_CARD_DARK);
+  tft.drawRoundRect(66, 72, 82, 19, 6, netCol);
+  drawCenteredText(netTxt, 107, 86, &FreeSansBold9pt7b, netCol);
 
   const char *pwrTxt = (currentMode == MODE_SOS) ? "+20dB" : (currentMode == MODE_TAG ? "+6dB" : "+9dB");
   uint16_t pwrCol = (currentMode == MODE_SOS) ? C_SOS : (currentMode == MODE_TAG ? C_CYAN : C_TEXT_DIM);
-  tft.fillRoundRect(158, 88, 60, 20, 6, C_CARD_DARK);
-  drawCenteredText(pwrTxt, 188, 103, &FreeSans9pt7b, pwrCol);
+  tft.fillRoundRect(154, 72, 62, 19, 6, C_CARD_DARK);
+  drawCenteredText(pwrTxt, 185, 86, &FreeSans9pt7b, pwrCol);
   if (flush) flushDisplay();
 }
 
@@ -514,7 +533,7 @@ static void drawLockScreen() {
 }
 
 // ---------------------------------------------------------------------------
-// Screen 2: Main Beacon Dashboard (Tactical 240x240 Watch Face)
+// Tile 1: Main Beacon Dashboard (Spacious 2x2 Human-Finger Mode Grid!)
 // ---------------------------------------------------------------------------
 static void drawUi(const char *toast = nullptr) {
   tft.fillScreen(C_BG);
@@ -522,32 +541,30 @@ static void drawUi(const char *toast = nullptr) {
 
   uint16_t col = modePrimaryColor(currentMode);
 
-  // Hero Status Card (y = 38..118)
-  tft.fillRoundRect(12, 38, 216, 80, 14, C_CARD);
-  tft.drawRoundRect(12, 38, 216, 80, 14, col);
-  tft.drawRoundRect(13, 39, 214, 78, 13, col);
+  // Compact Hero Status Card (y = 35..97, 62px tall)
+  tft.fillRoundRect(10, 35, 220, 62, 12, C_CARD);
+  tft.drawRoundRect(10, 35, 220, 62, 12, col);
+  drawRadioIcon(38, 66, currentMode, col);
 
-  drawRadioIcon(42, 78, currentMode, col);
-
-  tft.setFont(&FreeSansBold18pt7b);
+  tft.setFont(&FreeSansBold12pt7b);
   tft.setTextSize(1);
   tft.setTextColor(C_WHITE);
-  tft.setCursor(70, 74);
-  if (currentMode == MODE_SOS) tft.print("SOS ON");
-  else if (currentMode == MODE_OK) tft.print("OK ON");
-  else if (currentMode == MODE_TAG) tft.print("TAG ON");
+  tft.setCursor(66, 62);
+  if (currentMode == MODE_SOS) tft.print("SOS ACTIVE");
+  else if (currentMode == MODE_OK) tft.print("OK ACTIVE");
+  else if (currentMode == MODE_TAG) tft.print("TAG MODE");
   else tft.print("PAUSED");
   tft.setFont(nullptr);
 
-  drawNetworkBadge(toast);
+  drawNetworkBadge(toast, false);
 
-  // 4-Mode Action Row: [ OK ] [ TAG ] [ IDLE ] [ SOS ] (y = 126..184)
-  struct ModeBtn { int x; int w; const char *lbl; BeaconMode m; uint16_t activeCol; };
+  // BIG 2x2 Mode Grid (106x56px each — 2x wider for human fingers!)
+  struct ModeBtn { int x; int y; const char *lbl; const char *sub; BeaconMode m; uint16_t activeCol; };
   ModeBtn btns[4] = {
-    {  8, 52, "OK",   MODE_OK,   C_OK   },
-    { 65, 52, "TAG",  MODE_TAG,  C_CYAN },
-    {122, 52, "IDLE", MODE_IDLE, C_IDLE },
-    {179, 53, "SOS",  MODE_SOS,  C_SOS  },
+    {  10, 104, "OK",   "+9dBm",   MODE_OK,   C_OK   },
+    { 124, 104, "TAG",  "2-3 DAY", MODE_TAG,  C_CYAN },
+    {  10, 166, "IDLE", "BLE OFF", MODE_IDLE, C_IDLE },
+    { 124, 166, "SOS",  "+20dBm",  MODE_SOS,  C_SOS  },
   };
 
   for (int i = 0; i < 4; i++) {
@@ -555,24 +572,15 @@ static void drawUi(const char *toast = nullptr) {
     uint16_t bg  = active ? btns[i].activeCol : C_CARD;
     uint16_t brd = active ? C_WHITE : btns[i].activeCol;
     uint16_t txt = active ? C_BG : btns[i].activeCol;
+    uint16_t sub = active ? C_BG : C_TEXT_DIM;
 
-    tft.fillRoundRect(btns[i].x, 126, btns[i].w, 58, 10, bg);
-    tft.drawRoundRect(btns[i].x, 126, btns[i].w, 58, 10, brd);
-    drawCenteredText(btns[i].lbl, btns[i].x + btns[i].w / 2, 160, &FreeSansBold9pt7b, txt);
+    tft.fillRoundRect(btns[i].x, btns[i].y, 106, 56, 12, bg);
+    tft.drawRoundRect(btns[i].x, btns[i].y, 106, 56, 12, brd);
+    drawCenteredText(btns[i].lbl, btns[i].x + 53, btns[i].y + 28, &FreeSansBold12pt7b, txt);
+    drawCenteredText(btns[i].sub, btns[i].x + 53, btns[i].y + 47, &FreeSans9pt7b, sub);
   }
 
-  // Bottom Navigation Dock: [ RADAR ] [ ICE ] [ SETUP ] (y = 192..232)
-  tft.fillRoundRect(8, 192, 70, 40, 10, C_CARD);
-  tft.drawRoundRect(8, 192, 70, 40, 10, C_CYAN);
-  drawCenteredText("RADAR", 43, 218, &FreeSansBold9pt7b, C_CYAN);
-
-  tft.fillRoundRect(84, 192, 72, 40, 10, helpApActive ? C_SOS : C_SOS_DIM);
-  tft.drawRoundRect(84, 192, 72, 40, 10, C_SOS);
-  drawCenteredText("ICE", 120, 218, &FreeSansBold9pt7b, C_WHITE);
-
-  tft.fillRoundRect(162, 192, 70, 40, 10, C_CARD);
-  tft.drawRoundRect(162, 192, 70, 40, 10, C_BORDER);
-  drawCenteredText("SETUP", 197, 218, &FreeSansBold9pt7b, C_WHITE);
+  drawTileDots(0, col);
   flushDisplay();
 }
 
@@ -768,18 +776,21 @@ static void drawIcePage() {
     tft.print(ICE_ADDR_LINE3);
   }
 
-  // Bottom 3-button dock: [ MED/CALL ] [ AP:OFF/ON ] [ BACK ] (y = 192..232)
-  tft.fillRoundRect(8, 192, 68, 40, 10, C_CARD);
-  tft.drawRoundRect(8, 192, 68, 40, 10, C_CYAN);
-  drawCenteredText(iceTab == 0 ? "MED" : "CALL", 42, 218, &FreeSansBold9pt7b, C_CYAN);
+  // 2 BIG Bottom Buttons (106x36px each): [ MEDICAL/CALL ] [ HELP AP ] (y = 188..224)
+  tft.fillRoundRect(10, 188, 106, 36, 10, C_CARD);
+  tft.drawRoundRect(10, 188, 106, 36, 10, C_CYAN);
+  drawCenteredText(iceTab == 0 ? "MEDICAL" : "CONTACTS", 63, 211, &FreeSansBold9pt7b, C_CYAN);
 
-  tft.fillRoundRect(82, 192, 82, 40, 10, helpApActive ? C_SOS : C_CARD);
-  tft.drawRoundRect(82, 192, 82, 40, 10, helpApActive ? C_WHITE : C_IDLE);
-  drawCenteredText(helpApActive ? "AP:ON" : "HELP AP", 123, 218, &FreeSansBold9pt7b, helpApActive ? C_WHITE : C_IDLE);
-
-  tft.fillRoundRect(170, 192, 62, 40, 10, C_CARD);
-  tft.drawRoundRect(170, 192, 62, 40, 10, C_WHITE);
-  drawCenteredText("BACK", 201, 218, &FreeSansBold9pt7b, C_WHITE);
+  if (iceReturnPage == PAGE_LOCK) {
+    tft.fillRoundRect(124, 188, 106, 36, 10, C_CARD);
+    tft.drawRoundRect(124, 188, 106, 36, 10, C_WHITE);
+    drawCenteredText("BACK", 177, 211, &FreeSansBold9pt7b, C_WHITE);
+  } else {
+    tft.fillRoundRect(124, 188, 106, 36, 10, helpApActive ? C_SOS : C_CARD);
+    tft.drawRoundRect(124, 188, 106, 36, 10, helpApActive ? C_WHITE : C_IDLE);
+    drawCenteredText(helpApActive ? "AP: ON" : "HELP AP", 177, 211, &FreeSansBold9pt7b, helpApActive ? C_WHITE : C_IDLE);
+    drawTileDots(2, C_SOS);
+  }
   flushDisplay();
 }
 
@@ -838,14 +849,11 @@ static void drawRadarPage(bool scanning) {
   drawCard(12, 132, "AND / IOS",  vNet,  C_GOOGLE);
   drawCard(124,132, "OPEN WIFI",  vWifi, lastRadar.wifiOpen > 0 ? C_OK : C_TEXT_DIM);
 
-  // Bottom dock: SCAN | BACK
-  tft.fillRoundRect(12, 192, 104, 40, 10, C_CARD);
-  tft.drawRoundRect(12, 192, 104, 40, 10, C_CYAN);
-  drawCenteredText("RESCAN", 64, 218, &FreeSansBold9pt7b, C_CYAN);
-
-  tft.fillRoundRect(124, 192, 104, 40, 10, C_CARD);
-  tft.drawRoundRect(124, 192, 104, 40, 10, C_WHITE);
-  drawCenteredText("BACK", 176, 218, &FreeSansBold9pt7b, C_WHITE);
+  // Full-width BIG [ RESCAN RF ] button (216x38px, y = 186..224)
+  tft.fillRoundRect(12, 186, 216, 38, 10, C_CARD);
+  tft.drawRoundRect(12, 186, 216, 38, 10, C_CYAN);
+  drawCenteredText("RESCAN RF", 120, 211, &FreeSansBold9pt7b, C_CYAN);
+  drawTileDots(3, C_CYAN);
   flushDisplay();
 }
 
@@ -878,33 +886,22 @@ static void drawSettingsPage() {
   tft.drawRoundRect(126, 82, 92, 28, 8, C_BORDER);
   drawCenteredText("+", 172, 102, &FreeSansBold12pt7b, C_WHITE);
 
-  // Auto-Off toggle pill (y = 124..154)
+  // Auto-Off full-width chunky toggle (y = 126..170, 44px tall!)
   char tLbl[28];
   snprintf(tLbl, sizeof(tLbl), "Auto-Off: %lus", screenTimeoutMs / 1000);
-  tft.fillRoundRect(12, 124, 216, 30, 8, C_CARD);
-  tft.drawRoundRect(12, 124, 216, 30, 8, C_CYAN);
-  drawCenteredText(tLbl, 120, 145, &FreeSansBold9pt7b, C_CYAN);
+  tft.fillRoundRect(12, 126, 216, 44, 10, C_CARD);
+  tft.drawRoundRect(12, 126, 216, 44, 10, C_CYAN);
+  drawCenteredText(tLbl, 120, 154, &FreeSansBold9pt7b, C_CYAN);
 
-  // Slide-Lock toggle pill (y = 160..190)
+  // Slide-Lock full-width chunky toggle (y = 178..222, 44px tall!)
   char lLbl[28];
   snprintf(lLbl, sizeof(lLbl), "Slide Lock: %s", slideLockEnabled ? "ON" : "OFF");
   uint16_t lCol = slideLockEnabled ? C_OK : C_TEXT_DIM;
-  tft.fillRoundRect(12, 160, 216, 30, 8, C_CARD);
-  tft.drawRoundRect(12, 160, 216, 30, 8, lCol);
-  drawCenteredText(lLbl, 120, 181, &FreeSansBold9pt7b, lCol);
+  tft.fillRoundRect(12, 178, 216, 44, 10, C_CARD);
+  tft.drawRoundRect(12, 178, 216, 44, 10, lCol);
+  drawCenteredText(lLbl, 120, 206, &FreeSansBold9pt7b, lCol);
 
-  // Bottom dock: [ 2FA ] | [ MUSIC ] | [ BACK ] (y = 198..234)
-  tft.fillRoundRect(10, 198, 68, 36, 10, C_CARD);
-  tft.drawRoundRect(10, 198, 68, 36, 10, C_OK);
-  drawCenteredText("2FA", 44, 222, &FreeSansBold9pt7b, C_OK);
-
-  tft.fillRoundRect(86, 198, 68, 36, 10, C_CARD);
-  tft.drawRoundRect(86, 198, 68, 36, 10, C_CYAN);
-  drawCenteredText("MUSIC", 120, 222, &FreeSansBold9pt7b, C_CYAN);
-
-  tft.fillRoundRect(162, 198, 68, 36, 10, C_CARD);
-  tft.drawRoundRect(162, 198, 68, 36, 10, C_WHITE);
-  drawCenteredText("BACK", 196, 222, &FreeSansBold9pt7b, C_WHITE);
+  drawTileDots(5, C_WHITE);
   flushDisplay();
 }
 
@@ -1015,21 +1012,39 @@ static void drawTotpPage() {
   tft.fillScreen(C_BG);
   drawStatusHeader();
 
+  if (!totpUnlocked) {
+    // Locked Vault Tile (zero PIN leak when swiping past!)
+    tft.fillCircle(120, 78, 28, C_OK_DIM);
+    tft.drawCircle(120, 78, 28, C_OK);
+    // Padlock icon
+    tft.drawRoundRect(111, 63, 18, 16, 8, C_OK);
+    tft.fillRoundRect(107, 74, 26, 20, 4, C_OK);
+    tft.fillCircle(120, 84, 3, C_BG);
+    drawCenteredText("OFFLINE 2FA VAULT", 120, 126, &FreeSansBold9pt7b, C_WHITE);
+    drawCenteredText("PIN-Protected TOTP", 120, 144, &FreeSans9pt7b, C_TEXT_DIM);
+
+    tft.fillRoundRect(20, 158, 200, 56, 12, C_OK);
+    drawCenteredText("UNLOCK 2FA", 120, 192, &FreeSansBold9pt7b, C_BG);
+    drawTileDots(4, C_OK);
+    flushDisplay();
+    return;
+  }
+
   const TotpAccount &acc = TOTP_ACCOUNTS[totpIdx];
   time_t nowUtc = time(nullptr);
   bool timeValid = (nowUtc >= 1700000000);
 
-  // Account header pill (y = 38..66)
-  tft.fillRoundRect(12, 38, 216, 28, 8, C_CARD);
-  tft.drawRoundRect(12, 38, 216, 28, 8, C_OK);
+  // Account header pill (y = 36..62)
+  tft.fillRoundRect(12, 36, 216, 26, 8, C_CARD);
+  tft.drawRoundRect(12, 36, 216, 26, 8, C_OK);
   char hdr[40];
   snprintf(hdr, sizeof(hdr), "%s (%u/%u)", acc.name,
            static_cast<unsigned>(totpIdx + 1), static_cast<unsigned>(TOTP_COUNT));
-  drawCenteredText(hdr, 120, 58, &FreeSansBold9pt7b, C_OK);
+  drawCenteredText(hdr, 120, 55, &FreeSansBold9pt7b, C_OK);
 
-  // Big 6-digit code card (y = 74..152)
-  tft.fillRoundRect(12, 74, 216, 78, 12, C_CARD);
-  tft.drawRoundRect(12, 74, 216, 78, 12, timeValid ? C_CYAN : C_IDLE);
+  // Big 6-digit code card (y = 68..148)
+  tft.fillRoundRect(12, 68, 216, 80, 12, C_CARD);
+  tft.drawRoundRect(12, 68, 216, 80, 12, timeValid ? C_CYAN : C_IDLE);
 
   if (timeValid) {
     uint32_t code = computeTotp(acc.base32Secret, nowUtc);
@@ -1038,46 +1053,42 @@ static void drawTotpPage() {
     snprintf(codeBuf, sizeof(codeBuf), "%03lu %03lu",
              static_cast<unsigned long>(code / 1000),
              static_cast<unsigned long>(code % 1000));
-    drawCenteredText(codeBuf, 120, 118, &FreeSansBold18pt7b, C_WHITE);
+    drawCenteredText(codeBuf, 120, 114, &FreeSansBold18pt7b, C_WHITE);
 
-    // 30-second countdown bar
     uint16_t barCol = (secsLeft <= 5) ? C_SOS : (secsLeft <= 10 ? C_IDLE : C_OK);
-    tft.fillRoundRect(24, 132, 160, 10, 4, C_CARD_DARK);
+    tft.fillRoundRect(24, 128, 160, 10, 4, C_CARD_DARK);
     int w = map(secsLeft, 0, 30, 4, 160);
-    tft.fillRoundRect(24, 132, w, 10, 4, barCol);
+    tft.fillRoundRect(24, 128, w, 10, 4, barCol);
 
     char sBuf[8];
     snprintf(sBuf, sizeof(sBuf), "%ds", secsLeft);
-    drawCenteredText(sBuf, 204, 142, &FreeSansBold9pt7b, barCol);
+    drawCenteredText(sBuf, 204, 138, &FreeSansBold9pt7b, barCol);
   } else {
-    drawCenteredText("SYNC TIME", 120, 112, &FreeSansBold12pt7b, C_IDLE);
-    drawCenteredText("Run sync_time.py on USB", 120, 136, &FreeSans9pt7b, C_TEXT_DIM);
+    drawCenteredText("SYNC TIME", 120, 108, &FreeSansBold12pt7b, C_IDLE);
+    drawCenteredText("Use HELP AP or USB", 120, 132, &FreeSans9pt7b, C_TEXT_DIM);
   }
 
-  // UTC status line (y = 160..182)
+  // UTC status line (y = 154..176)
   if (timeValid) {
     struct tm tmUtc;
     gmtime_r(&nowUtc, &tmUtc);
     char tBuf[28];
     snprintf(tBuf, sizeof(tBuf), "UTC %02d:%02d:%02d  (Offline)",
              tmUtc.tm_hour, tmUtc.tm_min, tmUtc.tm_sec);
-    drawCenteredText(tBuf, 120, 176, &FreeSans9pt7b, C_TEXT_DIM);
+    drawCenteredText(tBuf, 120, 170, &FreeSans9pt7b, C_TEXT_DIM);
   } else {
-    drawCenteredText("Or connect Wi-Fi + NTP", 120, 176, &FreeSans9pt7b, C_TEXT_DIM);
+    drawCenteredText("Connect AP to auto-sync", 120, 170, &FreeSans9pt7b, C_TEXT_DIM);
   }
 
-  // Bottom 3-button dock: [ PREV ] [ NEXT ] [ BACK ] (y = 192..232)
-  tft.fillRoundRect(8, 192, 68, 40, 10, C_CARD);
-  tft.drawRoundRect(8, 192, 68, 40, 10, C_CYAN);
-  drawCenteredText("PREV", 42, 218, &FreeSansBold9pt7b, C_CYAN);
+  // 2 BIG Bottom Buttons: [ PREV ] [ NEXT ] (106x40px each, y = 184..224)
+  tft.fillRoundRect(10, 184, 106, 40, 10, C_CARD);
+  tft.drawRoundRect(10, 184, 106, 40, 10, C_CYAN);
+  drawCenteredText("PREV", 63, 210, &FreeSansBold9pt7b, C_CYAN);
 
-  tft.fillRoundRect(84, 192, 72, 40, 10, C_CARD);
-  tft.drawRoundRect(84, 192, 72, 40, 10, C_CYAN);
-  drawCenteredText("NEXT", 120, 218, &FreeSansBold9pt7b, C_CYAN);
-
-  tft.fillRoundRect(162, 192, 70, 40, 10, C_CARD);
-  tft.drawRoundRect(162, 192, 70, 40, 10, C_WHITE);
-  drawCenteredText("BACK", 197, 218, &FreeSansBold9pt7b, C_WHITE);
+  tft.fillRoundRect(124, 184, 106, 40, 10, C_CARD);
+  tft.drawRoundRect(124, 184, 106, 40, 10, C_CYAN);
+  drawCenteredText("NEXT", 177, 210, &FreeSansBold9pt7b, C_CYAN);
+  drawTileDots(4, C_OK);
   flushDisplay();
 }
 
@@ -1401,6 +1412,27 @@ static void dumpSdLog() {
 
 #include "spotify_remote.h"
 
+static void drawCurrentTile() {
+  if (currentPage == PAGE_BEACON)        drawUi();
+  else if (currentPage == PAGE_SPOTIFY)  drawSpotifyPage();
+  else if (currentPage == PAGE_ICE)      drawIcePage();
+  else if (currentPage == PAGE_RADAR)    drawRadarPage(false);
+  else if (currentPage == PAGE_TOTP)     drawTotpPage();
+  else if (currentPage == PAGE_SETTINGS) drawSettingsPage();
+  else if (currentPage == PAGE_LOCK)     drawLockScreen();
+  else if (currentPage == PAGE_PIN)      drawPinPage();
+}
+
+static void switchTile(int delta) {
+  if (currentPage == PAGE_SPOTIFY) closeSpotifyRemote();
+  if (currentPage == PAGE_TOTP) totpUnlocked = false;
+  iceReturnPage = PAGE_BEACON;
+  tileIndex = (tileIndex + delta + TILE_COUNT) % TILE_COUNT;
+  currentPage = TILE_PAGES[tileIndex];
+  lastUiTouch = millis();
+  drawCurrentTile();
+}
+
 // ---------------------------------------------------------------------------
 // Live Signal Radar
 // ---------------------------------------------------------------------------
@@ -1714,8 +1746,8 @@ void loop() {
     }
   }
 
-  // 2b. Live 1-second refresh on 2FA / TOTP screen
-  if (screenOn && currentPage == PAGE_TOTP && (millis() - lastTotpDraw >= 1000)) {
+  // 2b. Live 1-second refresh on unlocked 2FA / TOTP screen
+  if (screenOn && currentPage == PAGE_TOTP && totpUnlocked && (millis() - lastTotpDraw >= 1000)) {
     lastTotpDraw = millis();
     drawTotpPage();
   }
@@ -1734,20 +1766,25 @@ void loop() {
                               : (currentPage == PAGE_SPOTIFY ? 60000UL : RADAR_TIMEOUT_MS);
   if (screenOn && (millis() - lastUiTouch >= timeout)) {
     if (currentPage == PAGE_SPOTIFY) closeSpotifyRemote();
+    totpUnlocked = false;
     currentPage = slideLockEnabled ? PAGE_LOCK : PAGE_BEACON;
+    if (!slideLockEnabled) tileIndex = 0;
     sliderDragging = false;
     setScreen(false);
   }
 
-  // 4. Touch Input (ONLY active while screen is awake — Power button wakes!)
+  // 4. Touch Input: Slide-to-Unlock + Swipe Left/Right Carousel + Clean Tap-on-Release
   int16_t tx = 0, ty = 0;
   bool touching = screenOn && readTouch(tx, ty);
+  static bool    gestActive = false;
+  static bool    gestSwiped = false;
+  static int16_t gestStartX = 0, gestStartY = 0;
+  static int16_t gestLastX  = 0, gestLastY  = 0;
 
   if (touching) {
     lastUiTouch = millis();
 
     if (currentPage == PAGE_LOCK) {
-      // 1-tap public ICE button on Lock Screen (top-right)
       if (!sliderDragging && tx >= 170 && ty >= 32 && ty <= 72) {
         Serial.println("[TOUCH] ICE (from Lock Screen)");
         iceReturnPage = PAGE_LOCK;
@@ -1767,115 +1804,15 @@ void loop() {
             sliderKnobX = targetX;
             drawSliderTrack(sliderKnobX);
           }
-          // Unlock threshold (75% across track)
           if (sliderKnobX >= KNOB_MAX_X - 24) {
             Serial.println("[TOUCH] UNLOCKED via slide!");
             sliderDragging = false;
+            tileIndex = 0;
             currentPage = PAGE_BEACON;
             drawUi();
             delay(260);
           }
         }
-      }
-    } else if (currentPage == PAGE_BEACON) {
-      if (ty >= 122 && ty <= 188) {
-        if (tx < 62) {
-          Serial.println("[TOUCH] OK");
-          setMode(MODE_OK, false);
-        } else if (tx < 120) {
-          Serial.println("[TOUCH] TAG");
-          setMode(MODE_TAG, false);
-        } else if (tx < 177) {
-          Serial.println("[TOUCH] IDLE");
-          setMode(MODE_IDLE, false);
-        } else {
-          Serial.println("[TOUCH] SOS");
-          setMode(MODE_SOS, true);
-        }
-        delay(280);
-      } else if (ty > 188) {
-        if (tx < 80) {
-          Serial.println("[TOUCH] SIGNAL RADAR");
-          runSignalRadar();
-        } else if (tx < 160) {
-          Serial.println("[TOUCH] ICE");
-          iceReturnPage = PAGE_BEACON;
-          iceTab = 0;
-          currentPage = PAGE_ICE;
-          drawIcePage();
-        } else {
-          Serial.println("[TOUCH] SETTINGS");
-          currentPage = PAGE_SETTINGS;
-          drawSettingsPage();
-        }
-        delay(280);
-      }
-    } else if (currentPage == PAGE_ICE) {
-      if (ty >= 188) {
-        if (tx < 78) {
-          iceTab = (iceTab == 0) ? 1 : 0;
-          drawIcePage();
-        } else if (tx < 166) {
-          if (helpApActive) stopHelpAp();
-          else startHelpAp();
-          drawIcePage();
-        } else {
-          currentPage = iceReturnPage;
-          if (currentPage == PAGE_LOCK) drawLockScreen();
-          else drawUi();
-        }
-        delay(280);
-      }
-    } else if (currentPage == PAGE_RADAR) {
-      if (ty >= 188) {
-        if (tx < 120) {
-          Serial.println("[TOUCH] RADAR RESCAN");
-          runSignalRadar();
-        } else {
-          Serial.println("[TOUCH] RADAR BACK");
-          currentPage = PAGE_BEACON;
-          drawUi();
-        }
-        delay(280);
-      }
-    } else if (currentPage == PAGE_SETTINGS) {
-      if (ty >= 76 && ty <= 116) {
-        if (tx < 120) {
-          lcdBrightnessPct = (lcdBrightnessPct > 15) ? (lcdBrightnessPct - 15) : 10;
-        } else {
-          lcdBrightnessPct = (lcdBrightnessPct < 85) ? (lcdBrightnessPct + 15) : 100;
-        }
-        prefs.putUChar("bright", lcdBrightnessPct);
-        applyBacklight(true);
-        drawSettingsPage();
-        delay(220);
-      } else if (ty >= 122 && ty <= 156) {
-        if (screenTimeoutMs == 5000) screenTimeoutMs = 8000;
-        else if (screenTimeoutMs == 8000) screenTimeoutMs = 15000;
-        else screenTimeoutMs = 5000;
-        prefs.putULong("timeout", screenTimeoutMs);
-        drawSettingsPage();
-        delay(260);
-      } else if (ty >= 158 && ty <= 192) {
-        slideLockEnabled = !slideLockEnabled;
-        prefs.putBool("slidelock", slideLockEnabled);
-        drawSettingsPage();
-        delay(260);
-      } else if (ty > 194) {
-        if (tx < 82) {
-          pinLen = 0;
-          pinEntry[0] = '\0';
-          pinErrorFlash = false;
-          currentPage = PAGE_PIN;
-          drawPinPage();
-        } else if (tx < 158) {
-          currentPage = PAGE_SPOTIFY;
-          openSpotifyRemote();
-        } else {
-          currentPage = PAGE_BEACON;
-          drawUi();
-        }
-        delay(260);
       }
     } else if (currentPage == PAGE_PIN) {
       if (ty >= 78 && ty <= 238) {
@@ -1886,16 +1823,15 @@ void loop() {
         int idx = row * 3 + col;
         pinErrorFlash = false;
         if (idx == 9) {
-          // CLR
           pinLen = 0;
           pinEntry[0] = '\0';
           drawPinPage();
         } else if (idx == 11) {
-          // BACK
           pinLen = 0;
           pinEntry[0] = '\0';
-          currentPage = PAGE_SETTINGS;
-          drawSettingsPage();
+          tileIndex = 4;
+          currentPage = PAGE_TOTP;
+          drawTotpPage();
         } else {
           char digit = (idx == 10) ? '0' : static_cast<char>('1' + idx);
           if (pinLen < 4) {
@@ -1906,6 +1842,8 @@ void loop() {
             if (strcmp(pinEntry, TOTP_PIN) == 0) {
               pinLen = 0;
               pinEntry[0] = '\0';
+              totpUnlocked = true;
+              tileIndex = 4;
               currentPage = PAGE_TOTP;
               lastTotpDraw = millis();
               drawTotpPage();
@@ -1921,60 +1859,156 @@ void loop() {
         }
         delay(220);
       }
-    } else if (currentPage == PAGE_TOTP) {
-      if (ty >= 188) {
-        if (tx < 80) {
-          totpIdx = (totpIdx == 0) ? (TOTP_COUNT - 1) : (totpIdx - 1);
-          drawTotpPage();
-        } else if (tx < 160) {
-          totpIdx = (totpIdx + 1) % TOTP_COUNT;
-          drawTotpPage();
-        } else {
-          currentPage = PAGE_BEACON;
-          drawUi();
+    } else {
+      // Carousel Tiles: track swipe gesture vs clean tap
+      if (!gestActive) {
+        gestActive = true;
+        gestSwiped = false;
+        gestStartX = gestLastX = tx;
+        gestStartY = gestLastY = ty;
+      } else {
+        gestLastX = tx;
+        gestLastY = ty;
+        int16_t dx = gestLastX - gestStartX;
+        int16_t dy = gestLastY - gestStartY;
+        bool canSwipe = !(currentPage == PAGE_ICE && iceReturnPage == PAGE_LOCK);
+        if (canSwipe && !gestSwiped && abs(dx) >= 55 && abs(dx) > abs(dy) * 1.4f) {
+          gestSwiped = true;
+          switchTile(dx < 0 ? +1 : -1);
+          delay(180);
         }
-        delay(240);
       }
-    } else if (currentPage == PAGE_SPOTIFY) {
-      if (handleSpotifyTouch(tx, ty)) {
-        currentPage = PAGE_BEACON;
-        drawUi();
-      }
-      delay(240);
-    }
-  } else if (sliderDragging && currentPage == PAGE_LOCK) {
-    // Finger lifted before threshold -> snap knob back cleanly
-    sliderDragging = false;
-    sliderKnobX = KNOB_MIN_X;
-    drawSliderTrack(sliderKnobX);
-  }
-
-  // 5. Physical Side Buttons (600ms hold prevents pocket bumps; works even while locked!)
-  static unsigned long okHoldStart = 0;
-  static unsigned long sosHoldStart = 0;
-
-  if (digitalRead(PIN_KEY_OK) == LOW) {
-    if (okHoldStart == 0) okHoldStart = millis();
-    else if (millis() - okHoldStart >= 600) {
-      Serial.println("[BTN] OK (held 600ms)");
-      setMode(MODE_OK, false);
-      while (digitalRead(PIN_KEY_OK) == LOW) delay(20);
-      okHoldStart = 0;
     }
   } else {
+    if (sliderDragging && currentPage == PAGE_LOCK) {
+      sliderDragging = false;
+      sliderKnobX = KNOB_MIN_X;
+      drawSliderTrack(sliderKnobX);
+    }
+    if (gestActive) {
+      int16_t tapX = gestStartX;
+      int16_t tapY = gestStartY;
+      bool wasSwipe = gestSwiped;
+      gestActive = false;
+      gestSwiped = false;
+
+      if (!wasSwipe) {
+        // Clean tap-on-release on active Tile!
+        if (currentPage == PAGE_BEACON) {
+          if (tapY >= 102 && tapY <= 162) {
+            if (tapX < 120) { Serial.println("[TOUCH] OK");  setMode(MODE_OK, false); }
+            else            { Serial.println("[TOUCH] TAG"); setMode(MODE_TAG, false); }
+          } else if (tapY >= 164 && tapY <= 226) {
+            if (tapX < 120) { Serial.println("[TOUCH] IDLE"); setMode(MODE_IDLE, false); }
+            else            { Serial.println("[TOUCH] SOS");  setMode(MODE_SOS, true); }
+          }
+        } else if (currentPage == PAGE_SPOTIFY) {
+          handleSpotifyTouch(tapX, tapY);
+        } else if (currentPage == PAGE_ICE) {
+          if (tapY >= 184) {
+            if (tapX < 120) {
+              iceTab = (iceTab == 0) ? 1 : 0;
+              drawIcePage();
+            } else if (iceReturnPage == PAGE_LOCK) {
+              currentPage = PAGE_LOCK;
+              drawLockScreen();
+            } else {
+              if (helpApActive) stopHelpAp();
+              else startHelpAp();
+              drawIcePage();
+            }
+          }
+        } else if (currentPage == PAGE_RADAR) {
+          if (tapY >= 182) {
+            Serial.println("[TOUCH] RADAR RESCAN");
+            runSignalRadar();
+          }
+        } else if (currentPage == PAGE_TOTP) {
+          if (!totpUnlocked) {
+            if (tapY >= 148 && tapY <= 222) {
+              pinLen = 0;
+              pinEntry[0] = '\0';
+              pinErrorFlash = false;
+              currentPage = PAGE_PIN;
+              drawPinPage();
+            }
+          } else if (tapY >= 180) {
+            if (tapX < 120) totpIdx = (totpIdx == 0) ? (TOTP_COUNT - 1) : (totpIdx - 1);
+            else            totpIdx = (totpIdx + 1) % TOTP_COUNT;
+            drawTotpPage();
+          }
+        } else if (currentPage == PAGE_SETTINGS) {
+          if (tapY >= 76 && tapY <= 118) {
+            if (tapX < 120) lcdBrightnessPct = (lcdBrightnessPct > 15) ? (lcdBrightnessPct - 15) : 10;
+            else            lcdBrightnessPct = (lcdBrightnessPct < 85) ? (lcdBrightnessPct + 15) : 100;
+            prefs.putUChar("bright", lcdBrightnessPct);
+            applyBacklight(true);
+            drawSettingsPage();
+          } else if (tapY >= 124 && tapY <= 172) {
+            if (screenTimeoutMs == 5000) screenTimeoutMs = 8000;
+            else if (screenTimeoutMs == 8000) screenTimeoutMs = 15000;
+            else screenTimeoutMs = 5000;
+            prefs.putULong("timeout", screenTimeoutMs);
+            drawSettingsPage();
+          } else if (tapY >= 176 && tapY <= 226) {
+            slideLockEnabled = !slideLockEnabled;
+            prefs.putBool("slidelock", slideLockEnabled);
+            drawSettingsPage();
+          }
+        }
+      }
+    }
+  }
+
+  // 5. Physical Side Buttons:
+  //    Left  (GPIO 0): Short-press = Prev Tile | Hold 600ms = Instant OK
+  //    Right (GPIO 4): Short-press = Next Tile | Hold 600ms = Instant SOS
+  //    Mid   (GPIO 5): Short-press = Wake/Sleep | Hold 3s = Power Off
+  static unsigned long okHoldStart = 0;
+  static bool okLongFired = false;
+  static unsigned long sosHoldStart = 0;
+  static bool sosLongFired = false;
+
+  if (digitalRead(PIN_KEY_OK) == LOW) {
+    if (okHoldStart == 0) { okHoldStart = millis(); okLongFired = false; }
+    else if (!okLongFired && millis() - okHoldStart >= 600) {
+      okLongFired = true;
+      Serial.println("[BTN] OK (held 600ms)");
+      setMode(MODE_OK, false);
+    }
+  } else if (okHoldStart != 0) {
+    if (!okLongFired && millis() - okHoldStart >= 40) {
+      if (!screenOn) {
+        currentPage = slideLockEnabled ? PAGE_LOCK : TILE_PAGES[tileIndex];
+        setScreen(true);
+        drawCurrentTile();
+      } else if (currentPage != PAGE_LOCK && currentPage != PAGE_PIN) {
+        switchTile(-1);
+      }
+    }
     okHoldStart = 0;
+    okLongFired = false;
   }
 
   if (digitalRead(PIN_KEY_SOS) == LOW) {
-    if (sosHoldStart == 0) sosHoldStart = millis();
-    else if (millis() - sosHoldStart >= 600) {
+    if (sosHoldStart == 0) { sosHoldStart = millis(); sosLongFired = false; }
+    else if (!sosLongFired && millis() - sosHoldStart >= 600) {
+      sosLongFired = true;
       Serial.println("[BTN] SOS (held 600ms)");
       setMode(MODE_SOS, true);
-      while (digitalRead(PIN_KEY_SOS) == LOW) delay(20);
-      sosHoldStart = 0;
     }
-  } else {
+  } else if (sosHoldStart != 0) {
+    if (!sosLongFired && millis() - sosHoldStart >= 40) {
+      if (!screenOn) {
+        currentPage = slideLockEnabled ? PAGE_LOCK : TILE_PAGES[tileIndex];
+        setScreen(true);
+        drawCurrentTile();
+      } else if (currentPage != PAGE_LOCK && currentPage != PAGE_PIN) {
+        switchTile(+1);
+      }
+    }
     sosHoldStart = 0;
+    sosLongFired = false;
   }
 
   if (digitalRead(PIN_KEY_PWR) == LOW) {
@@ -1995,13 +2029,13 @@ void loop() {
     if (millis() - pwrPressStart > 50 && millis() - pwrPressStart < 1500) {
       if (screenOn) {
         if (currentPage == PAGE_SPOTIFY) closeSpotifyRemote();
+        totpUnlocked = false;
         currentPage = slideLockEnabled ? PAGE_LOCK : PAGE_BEACON;
         setScreen(false);
       } else {
-        currentPage = slideLockEnabled ? PAGE_LOCK : PAGE_BEACON;
+        currentPage = slideLockEnabled ? PAGE_LOCK : TILE_PAGES[tileIndex];
         setScreen(true);
-        if (currentPage == PAGE_LOCK) drawLockScreen();
-        else drawUi();
+        drawCurrentTile();
       }
     }
     pwrPressStart = 0;

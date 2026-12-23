@@ -395,90 +395,99 @@ static void drawSpotifyPage() {
   tft.fillScreen(C_BG);
   drawStatusHeader();
 
+  if (spView == SP_NOW_PLAYING && !spWifiReady) {
+    // Instant zero-lag Spotify Tile Splash (Wi-Fi stays off until tapped!)
+    tft.fillCircle(120, 78, 28, C_SPOTIFY_DIM);
+    tft.drawCircle(120, 78, 28, C_SPOTIFY);
+    tft.fillCircle(120, 78, 17, C_SPOTIFY);
+    tft.fillTriangle(116, 69, 116, 87, 130, 78, C_BG);
+    drawCenteredText("SPOTIFY REMOTE", 120, 126, &FreeSansBold9pt7b, C_WHITE);
+    drawCenteredText("Controls phone & laptop", 120, 144, &FreeSans9pt7b, C_TEXT_DIM);
+
+    tft.fillRoundRect(20, 158, 200, 56, 12, C_SPOTIFY);
+    drawCenteredText("CONNECT SPOTIFY", 120, 192, &FreeSansBold9pt7b, C_BG);
+    drawTileDots(1, C_SPOTIFY);
+    flushDisplay();
+    return;
+  }
+
   if (spView == SP_NOW_PLAYING) {
-    // Active device pill (y = 34..56)
-    tft.fillRoundRect(10, 34, 220, 22, 6, C_CARD);
-    tft.drawRoundRect(10, 34, 220, 22, 6, spIsPlaying ? C_SPOTIFY_DIM : C_BORDER);
-    tft.fillCircle(22, 45, 4, spIsPlaying ? C_SPOTIFY : C_IDLE);
+    // Active device pill (y = 33..53)
+    tft.fillRoundRect(10, 33, 220, 20, 6, C_CARD);
+    tft.drawRoundRect(10, 33, 220, 20, 6, spIsPlaying ? C_SPOTIFY_DIM : C_BORDER);
+    tft.fillCircle(21, 43, 4, spIsPlaying ? C_SPOTIFY : C_IDLE);
     tft.setFont(&FreeSansBold9pt7b);
     tft.setTextColor(spIsPlaying ? C_SPOTIFY : C_TEXT_DIM);
-    tft.setCursor(32, 50);
+    tft.setCursor(31, 48);
     tft.print(spTrunc(spActiveDevName, 18));
     tft.setFont(nullptr);
 
-    // Track Hero Card (y = 60..128)
-    tft.fillRoundRect(10, 60, 220, 68, 10, C_CARD);
-    tft.drawRoundRect(10, 60, 220, 68, 10, spIsPlaying ? C_SPOTIFY : C_BORDER);
-    drawCenteredText(spTrunc(spTrackTitle, 19).c_str(), 120, 82, &FreeSansBold9pt7b, C_WHITE);
-    drawCenteredText(spTrunc(spTrackArtist, 22).c_str(), 120, 100, &FreeSans9pt7b, C_CYAN);
+    // Track Hero Card (y = 57..119)
+    tft.fillRoundRect(10, 57, 220, 62, 10, C_CARD);
+    tft.drawRoundRect(10, 57, 220, 62, 10, spIsPlaying ? C_SPOTIFY : C_BORDER);
+    drawCenteredText(spTrunc(spTrackTitle, 19).c_str(), 120, 77, &FreeSansBold9pt7b, C_WHITE);
+    drawCenteredText(spTrunc(spTrackArtist, 22).c_str(), 120, 94, &FreeSans9pt7b, C_CYAN);
 
-    // Progress bar + timestamps (y = 108..124)
-    tft.fillRoundRect(20, 108, 200, 5, 2, C_CARD_DARK);
+    // Progress bar + timestamps (y = 101..115)
+    tft.fillRoundRect(20, 101, 200, 5, 2, C_CARD_DARK);
     if (spDurationMs > 0) {
       int pw = static_cast<int>((spProgressMs * 200LL) / spDurationMs);
       if (pw < 4) pw = 4;
       if (pw > 200) pw = 200;
-      tft.fillRoundRect(20, 108, pw, 5, 2, C_SPOTIFY);
-      tft.fillCircle(20 + pw, 110, 3, C_WHITE);
+      tft.fillRoundRect(20, 101, pw, 5, 2, C_SPOTIFY);
+      tft.fillCircle(20 + pw, 103, 3, C_WHITE);
     }
     tft.setFont(nullptr);
     tft.setTextSize(1);
     tft.setTextColor(C_TEXT_DIM);
-    tft.setCursor(20, 117);
+    tft.setCursor(20, 109);
     tft.print(spFmtTime(spProgressMs));
     String durStr = spFmtTime(spDurationMs);
-    tft.setCursor(220 - static_cast<int>(durStr.length()) * 6, 117);
+    tft.setCursor(220 - static_cast<int>(durStr.length()) * 6, 109);
     tft.print(durStr);
 
-    // Vector Transport Controls: [ |< ] [ PLAY/PAUSE ] [ >| ] (y = 132..166)
-    tft.fillRoundRect(10, 132, 62, 34, 8, C_CARD);
-    tft.drawRoundRect(10, 132, 62, 34, 8, C_BORDER);
-    // Prev icon: vertical bar + left triangle
-    tft.fillRect(32, 142, 3, 14, C_WHITE);
-    tft.fillTriangle(48, 142, 48, 156, 36, 149, C_WHITE);
+    // BIG Vector Transport Controls: [ |< ] [ PLAY/PAUSE ] [ >| ] (y = 123..165, 42px tall!)
+    tft.fillRoundRect(10, 123, 66, 42, 10, C_CARD);
+    tft.drawRoundRect(10, 123, 66, 42, 10, C_BORDER);
+    tft.fillRect(34, 136, 3, 16, C_WHITE);
+    tft.fillTriangle(51, 136, 51, 152, 38, 144, C_WHITE);
 
-    tft.fillRoundRect(78, 132, 84, 34, 8, spIsPlaying ? C_SPOTIFY : C_SPOTIFY_DIM);
-    tft.drawRoundRect(78, 132, 84, 34, 8, C_SPOTIFY);
+    tft.fillRoundRect(80, 123, 80, 42, 10, spIsPlaying ? C_SPOTIFY : C_SPOTIFY_DIM);
+    tft.drawRoundRect(80, 123, 80, 42, 10, C_SPOTIFY);
     if (spIsPlaying) {
-      // Pause icon (two bars)
-      tft.fillRoundRect(111, 141, 6, 16, 2, C_BG);
-      tft.fillRoundRect(123, 141, 6, 16, 2, C_BG);
+      tft.fillRoundRect(111, 135, 6, 18, 2, C_BG);
+      tft.fillRoundRect(123, 135, 6, 18, 2, C_BG);
     } else {
-      // Play triangle
-      tft.fillTriangle(114, 140, 114, 158, 130, 149, C_SPOTIFY);
+      tft.fillTriangle(113, 134, 113, 154, 131, 144, C_SPOTIFY);
     }
 
-    tft.fillRoundRect(168, 132, 62, 34, 8, C_CARD);
-    tft.drawRoundRect(168, 132, 62, 34, 8, C_BORDER);
-    // Next icon: right triangle + vertical bar
-    tft.fillTriangle(192, 142, 192, 156, 204, 149, C_WHITE);
-    tft.fillRect(205, 142, 3, 14, C_WHITE);
+    tft.fillRoundRect(164, 123, 66, 42, 10, C_CARD);
+    tft.drawRoundRect(164, 123, 66, 42, 10, C_BORDER);
+    tft.fillTriangle(189, 136, 189, 152, 202, 144, C_WHITE);
+    tft.fillRect(203, 136, 3, 16, C_WHITE);
 
-    // Volume bar: [ - ]  [====   ] XX%  [ + ] (y = 170..195)
-    tft.fillRoundRect(10, 170, 46, 25, 6, C_CARD_DARK);
-    tft.drawRoundRect(10, 170, 46, 25, 6, C_BORDER);
-    drawCenteredText("-", 33, 188, &FreeSansBold12pt7b, C_WHITE);
+    // Volume bar: [ - ]  [====   ]  [ + ] (y = 169..191)
+    tft.fillRoundRect(10, 169, 48, 22, 6, C_CARD_DARK);
+    tft.drawRoundRect(10, 169, 48, 22, 6, C_BORDER);
+    drawCenteredText("-", 34, 185, &FreeSansBold12pt7b, C_WHITE);
 
-    tft.fillRoundRect(62, 178, 116, 8, 4, C_CARD_DARK);
-    int vw = map(spVolumePct, 0, 100, 4, 116);
-    tft.fillRoundRect(62, 178, vw, 8, 4, C_CYAN);
+    tft.fillRoundRect(64, 176, 112, 8, 4, C_CARD_DARK);
+    int vw = map(spVolumePct, 0, 100, 4, 112);
+    tft.fillRoundRect(64, 176, vw, 8, 4, C_CYAN);
 
-    tft.fillRoundRect(184, 170, 46, 25, 6, C_CARD_DARK);
-    tft.drawRoundRect(184, 170, 46, 25, 6, C_BORDER);
-    drawCenteredText("+", 207, 188, &FreeSansBold12pt7b, C_WHITE);
+    tft.fillRoundRect(182, 169, 48, 22, 6, C_CARD_DARK);
+    tft.drawRoundRect(182, 169, 48, 22, 6, C_BORDER);
+    drawCenteredText("+", 206, 185, &FreeSansBold12pt7b, C_WHITE);
 
-    // Bottom dock: [ LIB ] [ DEV ] [ BACK ] (y = 200..234)
-    tft.fillRoundRect(10, 200, 68, 34, 8, C_CARD);
-    tft.drawRoundRect(10, 200, 68, 34, 8, C_SPOTIFY);
-    drawCenteredText("LIB", 44, 223, &FreeSansBold9pt7b, C_SPOTIFY);
+    // 2 BIG Bottom Buttons: [ LIBRARY ] [ DEVICES ] (y = 195..225)
+    tft.fillRoundRect(10, 195, 106, 30, 8, C_CARD);
+    tft.drawRoundRect(10, 195, 106, 30, 8, C_SPOTIFY);
+    drawCenteredText("LIBRARY", 63, 215, &FreeSansBold9pt7b, C_SPOTIFY);
 
-    tft.fillRoundRect(86, 200, 68, 34, 8, C_CARD);
-    tft.drawRoundRect(86, 200, 68, 34, 8, C_CYAN);
-    drawCenteredText("DEV", 120, 223, &FreeSansBold9pt7b, C_CYAN);
-
-    tft.fillRoundRect(162, 200, 68, 34, 8, C_CARD);
-    tft.drawRoundRect(162, 200, 68, 34, 8, C_WHITE);
-    drawCenteredText("BACK", 196, 223, &FreeSansBold9pt7b, C_WHITE);
+    tft.fillRoundRect(124, 195, 106, 30, 8, C_CARD);
+    tft.drawRoundRect(124, 195, 106, 30, 8, C_CYAN);
+    drawCenteredText("DEVICES", 177, 215, &FreeSansBold9pt7b, C_CYAN);
+    drawTileDots(1, C_SPOTIFY);
   } else if (spView == SP_DEVICES) {
     drawCenteredText("SPOTIFY DEVICES", 120, 50, &FreeSansBold9pt7b, C_CYAN);
     if (spDeviceCount == 0) {
@@ -597,15 +606,20 @@ static void closeSpotifyRemote() {
 }
 
 static bool handleSpotifyTouch(int16_t tx, int16_t ty) {
+  if (spView == SP_NOW_PLAYING && !spWifiReady) {
+    if (ty >= 148 && ty <= 220) {
+      openSpotifyRemote();
+    }
+    return false;
+  }
   if (spView == SP_NOW_PLAYING) {
-    if (ty >= 130 && ty <= 168) {
+    if (ty >= 120 && ty <= 166) {
       String resp;
       if (spActiveDevId.length() == 0) spFetchDevices(false);
-      if (tx < 76) {
+      if (tx < 78) {
         spApiRequest("POST", spWithDevice("/me/player/previous"), "", resp);
-      } else if (tx < 164) {
+      } else if (tx < 162) {
         bool wantPlay = !spIsPlaying;
-        // Optimistic instant visual toggle before network round-trip
         spIsPlaying = wantPlay;
         drawSpotifyPage();
         if (wantPlay) {
@@ -620,25 +634,22 @@ static bool handleSpotifyTouch(int16_t tx, int16_t ty) {
       spFetchNowPlaying();
       spLastPollMs = millis();
       drawSpotifyPage();
-    } else if (ty >= 169 && ty <= 197) {
+    } else if (ty >= 167 && ty <= 193) {
       if (tx < 70) spVolumePct = (spVolumePct >= 10) ? (spVolumePct - 10) : 0;
       else if (tx > 170) spVolumePct = (spVolumePct <= 90) ? (spVolumePct + 10) : 100;
       else return false;
-      drawSpotifyPage();  // Optimistic instant volume bar update
+      drawSpotifyPage();
       String resp;
       spApiRequest("PUT", spWithDevice("/me/player/volume?volume_percent=" + String(spVolumePct)), "", resp);
-    } else if (ty >= 198) {
-      if (tx < 82) {
+    } else if (ty >= 194) {
+      if (tx < 120) {
         spView = SP_LIBRARY;
         if (spPlaylistCount == 0) spFetchPlaylists();
         drawSpotifyPage();
-      } else if (tx < 158) {
+      } else {
         spView = SP_DEVICES;
         spFetchDevices(true);
         drawSpotifyPage();
-      } else {
-        closeSpotifyRemote();
-        return true;
       }
     }
   } else if (spView == SP_DEVICES) {
