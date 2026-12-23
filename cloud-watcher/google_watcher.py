@@ -440,6 +440,7 @@ LIVE_MAP_HTML = """<!doctype html>
   .dot.sos { background: #ff2a4b; box-shadow: 0 0 10px #ff2a4b; }
   #refreshBtn { background: #1e293b; color: #22d3ee; border: 1px solid #22d3ee; border-radius: 8px; padding: 6px 12px; font-weight: 600; font-size: 13px; cursor: pointer; }
   #map { flex: 1; width: 100%; background: #0b1017; }
+  .leaflet-tile-pane { filter: invert(100%) hue-rotate(180deg) brightness(92%) contrast(92%); }
   .panel { background: #0d121b; border-top: 1px solid #1e293b; padding: 14px 16px; display: flex; flex-direction: column; gap: 8px; }
   .row { display: flex; justify-content: space-between; align-items: center; font-size: 13px; color: #94a3b8; }
   .val { color: #f8fafc; font-weight: 600; }
@@ -464,8 +465,8 @@ LIVE_MAP_HTML = """<!doctype html>
 <script>
 const token = new URLSearchParams(location.search).get("token") || "";
 const map = L.map("map", { zoomControl: false }).setView([3.07, 101.60], 13);
-L.tileLayer("https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png", {
-  attribution: "&copy; OpenStreetMap &copy; CARTO", maxZoom: 19
+L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", {
+  attribution: "&copy; OpenStreetMap contributors", maxZoom: 19
 }).addTo(map);
 let layerGroup = L.layerGroup().addTo(map);
 let centeredOnce = false;
