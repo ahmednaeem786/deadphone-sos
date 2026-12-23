@@ -553,19 +553,38 @@ static String buildIcePortalHtml() {
   return h;
 }
 
+static void sendPortalRedirect() {
+  helpWebServer.sendHeader("Location", String("http://") + WiFi.softAPIP().toString() + "/", true);
+  helpWebServer.sendHeader("Cache-Control", "no-cache, no-store, must-revalidate");
+  helpWebServer.send(302, "text/plain", "");
+}
+
 static void startHelpAp() {
   if (helpApActive) return;
   WiFi.mode(WIFI_AP);
   WiFi.softAP("SOS-NEED-HELP-OPEN-ME");
   WiFi.setTxPower(WIFI_POWER_19_5dBm);
   delay(100);
+  dnsServer.setErrorReplyCode(DNSReplyCode::NoError);
   dnsServer.start(53, "*", WiFi.softAPIP());
+
   helpWebServer.on("/", []() {
+    helpWebServer.sendHeader("Cache-Control", "no-cache, no-store, must-revalidate");
     helpWebServer.send(200, "text/html", buildIcePortalHtml());
   });
-  helpWebServer.onNotFound([]() {
-    helpWebServer.send(200, "text/html", buildIcePortalHtml());
-  });
+  // Universal Captive Portal probe redirects (Android, iOS/macOS, Windows, Linux/Firefox)
+  helpWebServer.on("/generate_204", sendPortalRedirect);
+  helpWebServer.on("/gen_204", sendPortalRedirect);
+  helpWebServer.on("/hotspot-detect.html", sendPortalRedirect);
+  helpWebServer.on("/library/test/success.html", sendPortalRedirect);
+  helpWebServer.on("/connecttest.txt", sendPortalRedirect);
+  helpWebServer.on("/ncsi.txt", sendPortalRedirect);
+  helpWebServer.on("/redirect", sendPortalRedirect);
+  helpWebServer.on("/fwlink", sendPortalRedirect);
+  helpWebServer.on("/canonical.html", sendPortalRedirect);
+  helpWebServer.on("/success.txt", sendPortalRedirect);
+  helpWebServer.onNotFound(sendPortalRedirect);
+
   helpWebServer.begin();
   helpApActive = true;
   Serial.printf("[HELP-AP] Captive Portal ON: 'SOS-NEED-HELP-OPEN-ME' (%s)\n",
