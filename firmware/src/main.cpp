@@ -16,6 +16,9 @@
 #include <Fonts/FreeSansBold18pt7b.h>
 #include <esp_bt.h>
 #include <esp_sleep.h>
+#include <mbedtls/md.h>
+#include <sys/time.h>
+#include <time.h>
 
 // Dual-network BLE: Google Find Hub (0xFEAA) + Apple Find My (0x004C)
 #define ENABLE_APPLE_BEACON 1
@@ -53,6 +56,18 @@
   #define ICE_ADDR_LINE2 ""
   #define ICE_ADDR_LINE3 ""
 #endif
+
+// Optional offline 2FA / TOTP secrets (copy firmware/totp_secrets.example.h -> keys/totp_secrets.h)
+#if __has_include("totp_secrets.h")
+  #include "totp_secrets.h"
+#else
+  #define TOTP_PIN "1234"
+  struct TotpAccount { const char *name; const char *base32Secret; };
+  static const TotpAccount TOTP_ACCOUNTS[] = {
+    { "Demo 2FA", "JBSWY3DPEHPK3PXP" },
+  };
+#endif
+static constexpr size_t TOTP_COUNT = sizeof(TOTP_ACCOUNTS) / sizeof(TOTP_ACCOUNTS[0]);
 
 // ---------------------------------------------------------------------------
 // Waveshare ESP32-S3-Touch-LCD-1.54 Pinout
@@ -101,7 +116,15 @@ static constexpr uint16_t C_CYAN_DIM   = 0x09E7;  // Deep cyan tint
 
 enum BeaconMode : uint8_t { MODE_OK = 0, MODE_SOS = 1, MODE_IDLE = 2, MODE_TAG = 3 };
 enum NetworkSlot : uint8_t { SLOT_GOOGLE = 0, SLOT_APPLE = 1 };
-enum UiPage : uint8_t { PAGE_LOCK = 0, PAGE_BEACON = 1, PAGE_RADAR = 2, PAGE_SETTINGS = 3, PAGE_ICE = 4 };
+enum UiPage : uint8_t {
+  PAGE_LOCK = 0,
+  PAGE_BEACON = 1,
+  PAGE_RADAR = 2,
+  PAGE_SETTINGS = 3,
+  PAGE_ICE = 4,
+  PAGE_PIN = 5,
+  PAGE_TOTP = 6
+};
 
 static BeaconMode  currentMode   = MODE_OK;
 static NetworkSlot currentSlot   = SLOT_GOOGLE;
@@ -111,6 +134,13 @@ static uint8_t     iceTab        = 0;       // 0 = Contacts, 1 = Medical & Addre
 static bool        helpApActive  = false;   // SOS-NEED-HELP-OPEN-ME Wi-Fi Captive Portal
 static DNSServer   dnsServer;
 static WebServer   helpWebServer(80);
+
+// Offline 2FA / TOTP & PIN state
+static char          pinEntry[5]     = "";
+static uint8_t       pinLen          = 0;
+static bool          pinErrorFlash   = false;
+static size_t        totpIdx         = 0;
+static unsigned long lastTotpDraw    = 0;
 static bool        screenOn    = true;
 static unsigned long lastUiTouch     = 0;
 static unsigned long lastSlotSwitch  = 0;
@@ -814,10 +844,185 @@ static void drawSettingsPage() {
   tft.drawRoundRect(12, 160, 216, 30, 8, lCol);
   drawCenteredText(lLbl, 120, 181, &FreeSansBold9pt7b, lCol);
 
-  // BACK button (y = 198..234)
-  tft.fillRoundRect(12, 198, 216, 36, 10, C_CARD);
-  tft.drawRoundRect(12, 198, 216, 36, 10, C_WHITE);
-  drawCenteredText("BACK", 120, 222, &FreeSansBold9pt7b, C_WHITE);
+  // Bottom dock: [ 2FA ] | [ BACK ] (y = 198..234)
+  tft.fillRoundRect(12, 198, 102, 36, 10, C_CARD);
+  tft.drawRoundRect(12, 198, 102, 36, 10, C_OK);
+  drawCenteredText("2FA", 63, 222, &FreeSansBold9pt7b, C_OK);
+
+  tft.fillRoundRect(126, 198, 102, 36, 10, C_CARD);
+  tft.drawRoundRect(126, 198, 102, 36, 10, C_WHITE);
+  drawCenteredText("BACK", 177, 222, &FreeSansBold9pt7b, C_WHITE);
+}
+
+// ---------------------------------------------------------------------------
+// Screen 6 & 7: 4-Digit PIN Keypad + Offline RFC 6238 TOTP 2FA Authenticator
+// ---------------------------------------------------------------------------
+static size_t base32Decode(const char *encoded, uint8_t *out, size_t maxOut) {
+  uint32_t buffer = 0;
+  int bitsLeft = 0;
+  size_t count = 0;
+  for (const char *p = encoded; *p && count < maxOut; p++) {
+    char c = *p;
+    if (c == ' ' || c == '-' || c == '=') continue;
+    int val = -1;
+    if (c >= 'A' && c <= 'Z') val = c - 'A';
+    else if (c >= 'a' && c <= 'z') val = c - 'a';
+    else if (c >= '2' && c <= '7') val = c - '2' + 26;
+    if (val < 0) continue;
+    buffer = (buffer << 5) | static_cast<uint32_t>(val);
+    bitsLeft += 5;
+    if (bitsLeft >= 8) {
+      out[count++] = static_cast<uint8_t>((buffer >> (bitsLeft - 8)) & 0xFF);
+      bitsLeft -= 8;
+    }
+  }
+  return count;
+}
+
+static uint32_t computeTotp(const char *base32Secret, time_t utcNow) {
+  uint8_t key[64];
+  size_t keyLen = base32Decode(base32Secret, key, sizeof(key));
+  if (keyLen == 0) return 0;
+
+  uint64_t counter = static_cast<uint64_t>(utcNow) / 30ULL;
+  uint8_t msg[8];
+  for (int i = 7; i >= 0; i--) {
+    msg[i] = static_cast<uint8_t>(counter & 0xFF);
+    counter >>= 8;
+  }
+
+  // RFC 2104 HMAC-SHA1 using mbedtls_md (avoids MBEDTLS_MD_HMAC_C header mismatch in IDF 5)
+  const mbedtls_md_info_t *mdInfo = mbedtls_md_info_from_type(MBEDTLS_MD_SHA1);
+  if (!mdInfo) return 0;
+
+  uint8_t kBlock[64];
+  memset(kBlock, 0, sizeof(kBlock));
+  memcpy(kBlock, key, keyLen);
+
+  uint8_t innerBuf[64 + 8];
+  uint8_t outerBuf[64 + 20];
+  for (int i = 0; i < 64; i++) {
+    innerBuf[i] = kBlock[i] ^ 0x36;
+    outerBuf[i] = kBlock[i] ^ 0x5C;
+  }
+  memcpy(innerBuf + 64, msg, sizeof(msg));
+
+  uint8_t innerHash[20];
+  uint8_t hmac[20];
+  mbedtls_md(mdInfo, innerBuf, sizeof(innerBuf), innerHash);
+  memcpy(outerBuf + 64, innerHash, sizeof(innerHash));
+  mbedtls_md(mdInfo, outerBuf, sizeof(outerBuf), hmac);
+
+  int offset = hmac[19] & 0x0F;
+  uint32_t binCode = ((static_cast<uint32_t>(hmac[offset] & 0x7F)) << 24) |
+                     ((static_cast<uint32_t>(hmac[offset + 1] & 0xFF)) << 16) |
+                     ((static_cast<uint32_t>(hmac[offset + 2] & 0xFF)) << 8) |
+                     (static_cast<uint32_t>(hmac[offset + 3] & 0xFF));
+  return binCode % 1000000UL;
+}
+
+static void drawPinPage() {
+  tft.fillScreen(C_BG);
+  drawStatusHeader();
+
+  drawCenteredText(pinErrorFlash ? "WRONG PIN" : "ENTER 2FA PIN",
+                   120, 48, &FreeSansBold9pt7b, pinErrorFlash ? C_SOS : C_CYAN);
+
+  // 4 PIN dots (y = 58..72)
+  for (int i = 0; i < 4; i++) {
+    int cx = 72 + i * 32;
+    if (i < pinLen) tft.fillCircle(cx, 64, 7, pinErrorFlash ? C_SOS : C_OK);
+    else tft.drawCircle(cx, 64, 7, C_BORDER);
+  }
+
+  // 3x4 keypad grid (y = 80..236, 4 rows x 38px)
+  static const char *keys[12] = {
+    "1", "2", "3",
+    "4", "5", "6",
+    "7", "8", "9",
+    "CLR", "0", "BACK"
+  };
+  for (int r = 0; r < 4; r++) {
+    for (int c = 0; c < 3; c++) {
+      int idx = r * 3 + c;
+      int x = 12 + c * 74;
+      int y = 80 + r * 39;
+      uint16_t brd = (idx == 9) ? C_IDLE : (idx == 11 ? C_SOS : C_BORDER);
+      uint16_t txt = (idx == 9) ? C_IDLE : (idx == 11 ? C_SOS : C_WHITE);
+      tft.fillRoundRect(x, y, 68, 34, 8, C_CARD);
+      tft.drawRoundRect(x, y, 68, 34, 8, brd);
+      drawCenteredText(keys[idx], x + 34, y + 23, &FreeSansBold9pt7b, txt);
+    }
+  }
+}
+
+static void drawTotpPage() {
+  tft.fillScreen(C_BG);
+  drawStatusHeader();
+
+  const TotpAccount &acc = TOTP_ACCOUNTS[totpIdx];
+  time_t nowUtc = time(nullptr);
+  bool timeValid = (nowUtc >= 1700000000);
+
+  // Account header pill (y = 38..66)
+  tft.fillRoundRect(12, 38, 216, 28, 8, C_CARD);
+  tft.drawRoundRect(12, 38, 216, 28, 8, C_OK);
+  char hdr[40];
+  snprintf(hdr, sizeof(hdr), "%s (%u/%u)", acc.name,
+           static_cast<unsigned>(totpIdx + 1), static_cast<unsigned>(TOTP_COUNT));
+  drawCenteredText(hdr, 120, 58, &FreeSansBold9pt7b, C_OK);
+
+  // Big 6-digit code card (y = 74..152)
+  tft.fillRoundRect(12, 74, 216, 78, 12, C_CARD);
+  tft.drawRoundRect(12, 74, 216, 78, 12, timeValid ? C_CYAN : C_IDLE);
+
+  if (timeValid) {
+    uint32_t code = computeTotp(acc.base32Secret, nowUtc);
+    int secsLeft = 30 - static_cast<int>(nowUtc % 30);
+    char codeBuf[12];
+    snprintf(codeBuf, sizeof(codeBuf), "%03lu %03lu",
+             static_cast<unsigned long>(code / 1000),
+             static_cast<unsigned long>(code % 1000));
+    drawCenteredText(codeBuf, 120, 118, &FreeSansBold18pt7b, C_WHITE);
+
+    // 30-second countdown bar
+    uint16_t barCol = (secsLeft <= 5) ? C_SOS : (secsLeft <= 10 ? C_IDLE : C_OK);
+    tft.fillRoundRect(24, 132, 160, 10, 4, C_CARD_DARK);
+    int w = map(secsLeft, 0, 30, 4, 160);
+    tft.fillRoundRect(24, 132, w, 10, 4, barCol);
+
+    char sBuf[8];
+    snprintf(sBuf, sizeof(sBuf), "%ds", secsLeft);
+    drawCenteredText(sBuf, 204, 142, &FreeSansBold9pt7b, barCol);
+  } else {
+    drawCenteredText("SYNC TIME", 120, 112, &FreeSansBold12pt7b, C_IDLE);
+    drawCenteredText("Run sync_time.py on USB", 120, 136, &FreeSans9pt7b, C_TEXT_DIM);
+  }
+
+  // UTC status line (y = 160..182)
+  if (timeValid) {
+    struct tm tmUtc;
+    gmtime_r(&nowUtc, &tmUtc);
+    char tBuf[28];
+    snprintf(tBuf, sizeof(tBuf), "UTC %02d:%02d:%02d  (Offline)",
+             tmUtc.tm_hour, tmUtc.tm_min, tmUtc.tm_sec);
+    drawCenteredText(tBuf, 120, 176, &FreeSans9pt7b, C_TEXT_DIM);
+  } else {
+    drawCenteredText("Or connect Wi-Fi + NTP", 120, 176, &FreeSans9pt7b, C_TEXT_DIM);
+  }
+
+  // Bottom 3-button dock: [ PREV ] [ NEXT ] [ BACK ] (y = 192..232)
+  tft.fillRoundRect(8, 192, 68, 40, 10, C_CARD);
+  tft.drawRoundRect(8, 192, 68, 40, 10, C_CYAN);
+  drawCenteredText("PREV", 42, 218, &FreeSansBold9pt7b, C_CYAN);
+
+  tft.fillRoundRect(84, 192, 72, 40, 10, C_CARD);
+  tft.drawRoundRect(84, 192, 72, 40, 10, C_CYAN);
+  drawCenteredText("NEXT", 120, 218, &FreeSansBold9pt7b, C_CYAN);
+
+  tft.fillRoundRect(162, 192, 70, 40, 10, C_CARD);
+  tft.drawRoundRect(162, 192, 70, 40, 10, C_WHITE);
+  drawCenteredText("BACK", 197, 218, &FreeSansBold9pt7b, C_WHITE);
 }
 
 // ---------------------------------------------------------------------------
@@ -1223,6 +1428,21 @@ void loop() {
                     digitalRead(PIN_CHG_STAT), Serial ? 1 : 0, isCharging() ? 1 : 0);
     } else if (cmd == 'R' || cmd == 'r') {
       runSignalRadar();
+    } else if (cmd == 'U' || cmd == 'u') {
+      // Sync UTC Unix timestamp over USB Serial: e.g. "U1798028400"
+      long long ts = Serial.parseInt();
+      if (ts >= 1700000000LL) {
+        struct timeval tv;
+        tv.tv_sec = static_cast<time_t>(ts);
+        tv.tv_usec = 0;
+        settimeofday(&tv, nullptr);
+        uint32_t sampleCode = computeTotp(TOTP_ACCOUNTS[0].base32Secret, tv.tv_sec);
+        Serial.printf("[TIME] Synced UTC=%lld | TOTP[0](%s)=%06lu\n",
+                      ts, TOTP_ACCOUNTS[0].name, static_cast<unsigned long>(sampleCode));
+        if (screenOn && currentPage == PAGE_TOTP) drawTotpPage();
+      } else {
+        Serial.println("[TIME] Invalid timestamp (send U<unix_utc_seconds>)");
+      }
     } else if (cmd == 'T' || cmd == 't') {
       Serial.println("[I2C] Scanning SDA=42 SCL=41...");
       for (uint8_t addr = 1; addr < 127; addr++) {
@@ -1285,6 +1505,12 @@ void loop() {
     }
     if (curMv > 0) lastBatMvSample = curMv;
     if (screenOn) drawStatusHeader();
+  }
+
+  // 2b. Live 1-second refresh on 2FA / TOTP screen
+  if (screenOn && currentPage == PAGE_TOTP && (millis() - lastTotpDraw >= 1000)) {
+    lastTotpDraw = millis();
+    drawTotpPage();
   }
 
   // 3. Auto-dim screen (locks automatically when sleeping if slideLockEnabled)
@@ -1420,9 +1646,75 @@ void loop() {
         drawSettingsPage();
         delay(260);
       } else if (ty > 194) {
-        currentPage = PAGE_BEACON;
-        drawUi();
+        if (tx < 120) {
+          pinLen = 0;
+          pinEntry[0] = '\0';
+          pinErrorFlash = false;
+          currentPage = PAGE_PIN;
+          drawPinPage();
+        } else {
+          currentPage = PAGE_BEACON;
+          drawUi();
+        }
         delay(260);
+      }
+    } else if (currentPage == PAGE_PIN) {
+      if (ty >= 78 && ty <= 238) {
+        int col = (tx < 82) ? 0 : (tx < 156 ? 1 : 2);
+        int row = (ty - 80) / 39;
+        if (row < 0) row = 0;
+        if (row > 3) row = 3;
+        int idx = row * 3 + col;
+        pinErrorFlash = false;
+        if (idx == 9) {
+          // CLR
+          pinLen = 0;
+          pinEntry[0] = '\0';
+          drawPinPage();
+        } else if (idx == 11) {
+          // BACK
+          pinLen = 0;
+          pinEntry[0] = '\0';
+          currentPage = PAGE_SETTINGS;
+          drawSettingsPage();
+        } else {
+          char digit = (idx == 10) ? '0' : static_cast<char>('1' + idx);
+          if (pinLen < 4) {
+            pinEntry[pinLen++] = digit;
+            pinEntry[pinLen] = '\0';
+          }
+          if (pinLen == 4) {
+            if (strcmp(pinEntry, TOTP_PIN) == 0) {
+              pinLen = 0;
+              pinEntry[0] = '\0';
+              currentPage = PAGE_TOTP;
+              lastTotpDraw = millis();
+              drawTotpPage();
+            } else {
+              pinErrorFlash = true;
+              pinLen = 0;
+              pinEntry[0] = '\0';
+              drawPinPage();
+            }
+          } else {
+            drawPinPage();
+          }
+        }
+        delay(220);
+      }
+    } else if (currentPage == PAGE_TOTP) {
+      if (ty >= 188) {
+        if (tx < 80) {
+          totpIdx = (totpIdx == 0) ? (TOTP_COUNT - 1) : (totpIdx - 1);
+          drawTotpPage();
+        } else if (tx < 160) {
+          totpIdx = (totpIdx + 1) % TOTP_COUNT;
+          drawTotpPage();
+        } else {
+          currentPage = PAGE_BEACON;
+          drawUi();
+        }
+        delay(240);
       }
     }
   } else if (sliderDragging && currentPage == PAGE_LOCK) {

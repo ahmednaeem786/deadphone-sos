@@ -42,6 +42,10 @@ When your phone dies or has no service, turn on the box, tap **`OK`** or **`SOS`
   - **Emergency Info (ICE) Card + `SOS` Captive Portal Wi-Fi Beacon:**
     - Zero-PIN 1-tap **`ICE`** button right on the Lock Screen (accessible even while locked!) and Dashboard showing **ICE Contacts** (Tab 1) and **Blood Type / Medical Conditions / Allergies / Full Address** (Tab 2), loaded from local gitignored `keys/ice_secrets.h` (template in `firmware/ice_secrets.example.h`).
     - 1-tap **`HELP AP`** toggle spins up an open `+20 dBm` Wi-Fi Captive Portal (`SOS-NEED-HELP-OPEN-ME`, ~100m range) that auto-opens a mobile emergency webpage on any passerby's phone with clickable `tel:` Call buttons for your family.
+  - **PIN-Locked Offline 2FA / TOTP Authenticator (RFC 6238):**
+    - Accessible via **`SETUP → 2FA`** behind a 4-digit touchscreen PIN keypad (`PAGE_PIN`).
+    - Pure-C HMAC-SHA1 (`mbedtls`) TOTP generator displays live 6-digit codes + 30-second countdown bar + `PREV` / `NEXT` account switcher, 100% compatible with Google Authenticator Base32 secrets stored in local gitignored `keys/totp_secrets.h` (template in `firmware/totp_secrets.example.h`).
+    - Sync exact UTC clock in 1 second over USB via `python tools/sync_time.py` (`U<unix_ts>` Serial command).
   - **Charging Detection & Vector Lightning Bolt:** Combines ETA6098 `CHG_STAT` (`GPIO 3`), USB CDC, and voltage-rise detection to display an amber ⚡ lightning bolt in the header and `CHARGING` badge on the Lock Screen.
   - **Interactive Slide-to-Unlock Lock Screen:** Drag the glowing thumb knob across the bottom track to unlock after waking with `PWR` (toggleable in `SETUP` & persisted in NVS alongside PWM brightness and Auto-Off timer); physical `OK` / `SOS` side buttons still work with a `600ms` hold even while locked.
 - **Live Signal Radar Screen (2×2 Metric Cards):**
@@ -90,7 +94,10 @@ deadphone-sos/
 │   ├── platformio.ini             # ESP32-S3 PlatformIO config (Arduino 4.x + Adafruit GFX/ST7789)
 │   ├── src/main.cpp               # Dual-network BLE, Wi-Fi SMTP fallback, Touch UI, Radar, LittleFS log
 │   ├── wifi_secrets.example.h     # Template for optional keys/wifi_secrets.h
-│   └── ice_secrets.example.h      # Template for optional keys/ice_secrets.h (personal ICE card)
+│   ├── ice_secrets.example.h      # Template for optional keys/ice_secrets.h (personal ICE card)
+│   └── totp_secrets.example.h     # Template for optional keys/totp_secrets.h (2FA PIN & Base32 keys)
+├── tools/
+│   └── sync_time.py               # 1-second USB UTC clock sync for offline 2FA / TOTP
 ├── cloud-watcher/
 │   ├── google_watcher.py          # Google Find Hub -> Gmail SMTP watcher (6h persisted key refresh)
 │   ├── watcher.py                 # Apple Find My (FindMy.py) -> Gmail SMTP watcher + --login / --test-email
@@ -142,11 +149,10 @@ pio run -d firmware -t upload --upload-port COM8
 
 ## Roadmap (Prioritized Build Order)
 
-1. **Offline 2FA / TOTP Authenticator + USB Auto-Typer** — PIN-locked 6-digit TOTP codes + native USB-OTG keyboard auto-type
-2. **Auto Fall / Impact SOS (`QMI8658` 6-axis IMU @ `0x6B`)** — 15s cancel countdown on hard impact + motion-adaptive BLE interval
-3. **Pocket USB / BLE Macro & Media Controller** — native USB-OTG / BLE HID Stream Deck & Spotify controls
-4. **USB MicroSD Card Reader Mode + Pocket Offline Voice Notes (`ES7210` @ `0x40`)** — mount TF slot over USB-C + record `.wav` voice memos / Wi-Fi Voice Memo SOS
-5. **Oracle Always Free VPS Backup** — secondary forever-free always-on Ubuntu VM option if ever moving off Azure for Students
+1. **Auto Fall / Impact SOS (`QMI8658` 6-axis IMU @ `0x6B`)** — 15s cancel countdown on hard impact + motion-adaptive BLE interval
+2. **Pocket USB / BLE Macro & Media Controller** — native USB-OTG / BLE HID Stream Deck & Spotify controls (plus optional USB HID 2FA auto-typer)
+3. **USB MicroSD Card Reader Mode + Pocket Offline Voice Notes (`ES7210` @ `0x40`)** — mount TF slot over USB-C + record `.wav` voice memos / Wi-Fi Voice Memo SOS
+4. **Oracle Always Free VPS Backup** — secondary forever-free always-on Ubuntu VM option if ever moving off Azure for Students
 
 ---
 
