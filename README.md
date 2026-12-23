@@ -39,6 +39,9 @@ When your phone dies or has no service, turn on the box, tap **`OK`** or **`SOS`
   - Smooth `FreeSans` / `FreeSansBold` vector typography on a dark-obsidian card layout with custom vector battery capsule icon, live broadcast ring / pause icons, and live `GOOGLE` / `APPLE` + `+20dB` / `+9dB` badges.
   - **4-Mode Control (`OK` / `TAG` / `IDLE` / `SOS`):**
     - **`OK`** (`100–200ms`, `+9 dBm`), **`SOS`** (`20–30ms`, `+20 dBm` max range), **`TAG`** (ultra-low-power **Lost Keychain Tracker** mode: `800–1000ms`, `+6 dBm`, `15s` Google ↔ Apple slot switch, drops CPU to `80 MHz` when screen sleeps for **2–3+ day battery**), and **`IDLE`** (stops BLE completely without powering off).
+  - **Emergency Info (ICE) Card + `SOS` Captive Portal Wi-Fi Beacon:**
+    - Zero-PIN 1-tap **`ICE`** button right on the Lock Screen (accessible even while locked!) and Dashboard showing **ICE Contacts** (Tab 1) and **Blood Type / Medical Conditions / Allergies / Full Address** (Tab 2), loaded from local gitignored `keys/ice_secrets.h` (template in `firmware/ice_secrets.example.h`).
+    - 1-tap **`HELP AP`** toggle spins up an open `+20 dBm` Wi-Fi Captive Portal (`SOS-NEED-HELP-OPEN-ME`, ~100m range) that auto-opens a mobile emergency webpage on any passerby's phone with clickable `tel:` Call buttons for your family.
   - **Charging Detection & Vector Lightning Bolt:** Combines ETA6098 `CHG_STAT` (`GPIO 3`), USB CDC, and voltage-rise detection to display an amber ⚡ lightning bolt in the header and `CHARGING` badge on the Lock Screen.
   - **Interactive Slide-to-Unlock Lock Screen:** Drag the glowing thumb knob across the bottom track to unlock after waking with `PWR` (toggleable in `SETUP` & persisted in NVS alongside PWM brightness and Auto-Off timer); physical `OK` / `SOS` side buttons still work with a `600ms` hold even while locked.
 - **Live Signal Radar Screen (2×2 Metric Cards):**
@@ -86,7 +89,8 @@ deadphone-sos/
 ├── firmware/
 │   ├── platformio.ini             # ESP32-S3 PlatformIO config (Arduino 4.x + Adafruit GFX/ST7789)
 │   ├── src/main.cpp               # Dual-network BLE, Wi-Fi SMTP fallback, Touch UI, Radar, LittleFS log
-│   └── wifi_secrets.example.h     # Template for optional keys/wifi_secrets.h
+│   ├── wifi_secrets.example.h     # Template for optional keys/wifi_secrets.h
+│   └── ice_secrets.example.h      # Template for optional keys/ice_secrets.h (personal ICE card)
 ├── cloud-watcher/
 │   ├── google_watcher.py          # Google Find Hub -> Gmail SMTP watcher (6h persisted key refresh)
 │   ├── watcher.py                 # Apple Find My (FindMy.py) -> Gmail SMTP watcher + --login / --test-email
@@ -138,12 +142,11 @@ pio run -d firmware -t upload --upload-port COM8
 
 ## Roadmap (Prioritized Build Order)
 
-1. **Emergency Info (ICE) Screen + PIN-Locked Dead-Phone Survival Card** — public emergency contact/QR screen + PIN-locked family numbers, addresses, & critical refs (plus optional `SOS` Captive Portal Wi-Fi Beacon)
-2. **Offline 2FA / TOTP Authenticator + USB Auto-Typer** — PIN-locked 6-digit TOTP codes + native USB-OTG keyboard auto-type
-3. **Auto Fall / Impact SOS (`QMI8658` 6-axis IMU @ `0x6B`)** — 15s cancel countdown on hard impact + motion-adaptive BLE interval
-4. **Pocket USB / BLE Macro & Media Controller** — native USB-OTG / BLE HID Stream Deck & Spotify controls
-5. **USB MicroSD Card Reader Mode + Pocket Offline Voice Notes (`ES7210` @ `0x40`)** — mount TF slot over USB-C + record `.wav` voice memos / Wi-Fi Voice Memo SOS
-6. **Oracle Always Free VPS Backup** — secondary forever-free always-on Ubuntu VM option if ever moving off Azure for Students
+1. **Offline 2FA / TOTP Authenticator + USB Auto-Typer** — PIN-locked 6-digit TOTP codes + native USB-OTG keyboard auto-type
+2. **Auto Fall / Impact SOS (`QMI8658` 6-axis IMU @ `0x6B`)** — 15s cancel countdown on hard impact + motion-adaptive BLE interval
+3. **Pocket USB / BLE Macro & Media Controller** — native USB-OTG / BLE HID Stream Deck & Spotify controls
+4. **USB MicroSD Card Reader Mode + Pocket Offline Voice Notes (`ES7210` @ `0x40`)** — mount TF slot over USB-C + record `.wav` voice memos / Wi-Fi Voice Memo SOS
+5. **Oracle Always Free VPS Backup** — secondary forever-free always-on Ubuntu VM option if ever moving off Azure for Students
 
 ---
 

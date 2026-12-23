@@ -1,8 +1,10 @@
 #include <Arduino.h>
 #include <BLE.h>
+#include <DNSServer.h>
 #include <LittleFS.h>
 #include <Preferences.h>
 #include <SPI.h>
+#include <WebServer.h>
 #include <Wire.h>
 #include <WiFi.h>
 #include <WiFiClientSecure.h>
@@ -28,6 +30,28 @@
   #define HAS_WIFI_SECRETS 1
 #else
   #define HAS_WIFI_SECRETS 0
+#endif
+
+// Optional personal Emergency (ICE) card (copy firmware/ice_secrets.example.h -> keys/ice_secrets.h)
+#if __has_include("ice_secrets.h")
+  #include "ice_secrets.h"
+#else
+  #define ICE_NAME       "deadphone-sos Owner"
+  #define ICE_OWN_PHONE  "Set keys/ice_secrets.h"
+  #define ICE_BLOOD_TYPE "--"
+  #define ICE_CONDITIONS "None"
+  #define ICE_ALLERGIES  "None"
+  #define ICE_DOB        "--"
+  #define ICE_BODY_STATS "--"
+  #define ICE_C1_LABEL   "Contact 1"
+  #define ICE_C1_PHONE   "--"
+  #define ICE_C2_LABEL   "Contact 2"
+  #define ICE_C2_PHONE   "--"
+  #define ICE_C3_LABEL   "Contact 3"
+  #define ICE_C3_PHONE   "--"
+  #define ICE_ADDR_LINE1 "Edit keys/ice_secrets.h"
+  #define ICE_ADDR_LINE2 ""
+  #define ICE_ADDR_LINE3 ""
 #endif
 
 // ---------------------------------------------------------------------------
@@ -77,11 +101,16 @@ static constexpr uint16_t C_CYAN_DIM   = 0x09E7;  // Deep cyan tint
 
 enum BeaconMode : uint8_t { MODE_OK = 0, MODE_SOS = 1, MODE_IDLE = 2, MODE_TAG = 3 };
 enum NetworkSlot : uint8_t { SLOT_GOOGLE = 0, SLOT_APPLE = 1 };
-enum UiPage : uint8_t { PAGE_LOCK = 0, PAGE_BEACON = 1, PAGE_RADAR = 2, PAGE_SETTINGS = 3 };
+enum UiPage : uint8_t { PAGE_LOCK = 0, PAGE_BEACON = 1, PAGE_RADAR = 2, PAGE_SETTINGS = 3, PAGE_ICE = 4 };
 
-static BeaconMode  currentMode = MODE_OK;
-static NetworkSlot currentSlot = SLOT_GOOGLE;
-static UiPage      currentPage = PAGE_BEACON;
+static BeaconMode  currentMode   = MODE_OK;
+static NetworkSlot currentSlot   = SLOT_GOOGLE;
+static UiPage      currentPage   = PAGE_BEACON;
+static UiPage      iceReturnPage = PAGE_BEACON;
+static uint8_t     iceTab        = 0;       // 0 = Contacts, 1 = Medical & Address
+static bool        helpApActive  = false;   // SOS-NEED-HELP-OPEN-ME Wi-Fi Captive Portal
+static DNSServer   dnsServer;
+static WebServer   helpWebServer(80);
 static bool        screenOn    = true;
 static unsigned long lastUiTouch     = 0;
 static unsigned long lastSlotSwitch  = 0;
@@ -393,6 +422,11 @@ static void drawLockScreen() {
   uint16_t col = modePrimaryColor(currentMode);
   uint16_t dim = modeDimColor(currentMode);
 
+  // 1-tap public ICE button on top-right of Lock Screen (accessible while locked!)
+  tft.fillRoundRect(178, 36, 52, 26, 8, C_SOS_DIM);
+  tft.drawRoundRect(178, 36, 52, 26, 8, C_SOS);
+  drawCenteredText("ICE", 204, 54, &FreeSansBold9pt7b, C_WHITE);
+
   // Central glowing status emblem
   tft.fillCircle(120, 92, 46, dim);
   tft.drawCircle(120, 92, 46, col);
@@ -472,14 +506,177 @@ static void drawUi(const char *toast = nullptr) {
     drawCenteredText(btns[i].lbl, btns[i].x + btns[i].w / 2, 160, &FreeSansBold9pt7b, txt);
   }
 
-  // Bottom Navigation Dock: [ RADAR ] | [ SETUP ] (y = 192..232)
-  tft.fillRoundRect(10, 192, 106, 40, 10, C_CARD);
-  tft.drawRoundRect(10, 192, 106, 40, 10, C_CYAN);
-  drawCenteredText("RADAR", 63, 218, &FreeSansBold9pt7b, C_CYAN);
+  // Bottom Navigation Dock: [ RADAR ] [ ICE ] [ SETUP ] (y = 192..232)
+  tft.fillRoundRect(8, 192, 70, 40, 10, C_CARD);
+  tft.drawRoundRect(8, 192, 70, 40, 10, C_CYAN);
+  drawCenteredText("RADAR", 43, 218, &FreeSansBold9pt7b, C_CYAN);
 
-  tft.fillRoundRect(124, 192, 106, 40, 10, C_CARD);
-  tft.drawRoundRect(124, 192, 106, 40, 10, C_BORDER);
-  drawCenteredText("SETUP", 177, 218, &FreeSansBold9pt7b, C_WHITE);
+  tft.fillRoundRect(84, 192, 72, 40, 10, helpApActive ? C_SOS : C_SOS_DIM);
+  tft.drawRoundRect(84, 192, 72, 40, 10, C_SOS);
+  drawCenteredText("ICE", 120, 218, &FreeSansBold9pt7b, C_WHITE);
+
+  tft.fillRoundRect(162, 192, 70, 40, 10, C_CARD);
+  tft.drawRoundRect(162, 192, 70, 40, 10, C_BORDER);
+  drawCenteredText("SETUP", 197, 218, &FreeSansBold9pt7b, C_WHITE);
+}
+
+// ---------------------------------------------------------------------------
+// Screen 5: Emergency Info (ICE) Card + SOS Captive Portal Wi-Fi Beacon
+// ---------------------------------------------------------------------------
+static String buildIcePortalHtml() {
+  String clean1 = String(ICE_C1_PHONE); clean1.replace(" ", ""); clean1.replace("-", "");
+  String clean2 = String(ICE_C2_PHONE); clean2.replace(" ", ""); clean2.replace("-", "");
+  String clean3 = String(ICE_C3_PHONE); clean3.replace(" ", ""); clean3.replace("-", "");
+  String h = "<!doctype html><html><head><meta charset='utf-8'>"
+             "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+             "<title>EMERGENCY ICE</title><style>"
+             "body{background:#090d14;color:#f8fafc;font-family:-apple-system,sans-serif;margin:0;padding:16px}"
+             ".hdr{background:#dc2626;padding:14px;border-radius:12px;text-align:center;font-weight:800;font-size:20px}"
+             ".card{background:#121824;border:1px solid #263248;border-radius:12px;padding:14px;margin-top:12px}"
+             ".lbl{color:#94a3b8;font-size:12px;text-transform:uppercase;letter-spacing:.5px}"
+             ".val{font-size:17px;font-weight:700;margin-top:2px;margin-bottom:8px}"
+             ".btn{display:block;background:#10b981;color:#05070a;text-decoration:none;font-weight:800;"
+             "text-align:center;padding:13px;border-radius:10px;margin-top:10px;font-size:16px}"
+             ".b2{background:#38bdf8}"
+             "</style></head><body>"
+             "<div class='hdr'>EMERGENCY / ICE INFO</div>"
+             "<div class='card'><div class='lbl'>Owner</div><div class='val'>" ICE_NAME "</div>"
+             "<div class='lbl'>Blood / Conditions / Allergies</div>"
+             "<div class='val'>" ICE_BLOOD_TYPE " &middot; " ICE_CONDITIONS " &middot; Allergy: " ICE_ALLERGIES "</div>"
+             "<div class='lbl'>DOB &amp; Stats</div><div class='val'>" ICE_DOB " (" ICE_BODY_STATS ")</div>"
+             "<div class='lbl'>Address</div><div class='val'>" ICE_ADDR_LINE1 "<br>" ICE_ADDR_LINE2 "<br>" ICE_ADDR_LINE3 "</div></div>"
+             "<div class='card'><div class='lbl'>Tap to Call Family Immediately</div>"
+             "<a class='btn' href='tel:" + clean1 + "'>Call " ICE_C1_LABEL " (" ICE_C1_PHONE ")</a>"
+             "<a class='btn b2' href='tel:" + clean2 + "'>Call " ICE_C2_LABEL " (" ICE_C2_PHONE ")</a>"
+             "<a class='btn b2' href='tel:" + clean3 + "'>Call " ICE_C3_LABEL " (" ICE_C3_PHONE ")</a>"
+             "</div></body></html>";
+  return h;
+}
+
+static void startHelpAp() {
+  if (helpApActive) return;
+  WiFi.mode(WIFI_AP);
+  WiFi.softAP("SOS-NEED-HELP-OPEN-ME");
+  WiFi.setTxPower(WIFI_POWER_19_5dBm);
+  delay(100);
+  dnsServer.start(53, "*", WiFi.softAPIP());
+  helpWebServer.on("/", []() {
+    helpWebServer.send(200, "text/html", buildIcePortalHtml());
+  });
+  helpWebServer.onNotFound([]() {
+    helpWebServer.send(200, "text/html", buildIcePortalHtml());
+  });
+  helpWebServer.begin();
+  helpApActive = true;
+  Serial.printf("[HELP-AP] Captive Portal ON: 'SOS-NEED-HELP-OPEN-ME' (%s)\n",
+                WiFi.softAPIP().toString().c_str());
+}
+
+static void stopHelpAp() {
+  if (!helpApActive) return;
+  helpWebServer.stop();
+  dnsServer.stop();
+  WiFi.softAPdisconnect(true);
+  WiFi.mode(WIFI_OFF);
+  helpApActive = false;
+  Serial.println("[HELP-AP] Captive Portal OFF");
+}
+
+static void drawIcePage() {
+  tft.fillScreen(C_BG);
+  drawStatusHeader();
+
+  // Crimson ICE Header Banner (y = 36..62)
+  tft.fillRoundRect(10, 36, 220, 26, 8, C_SOS);
+  // Mini white medical cross
+  tft.fillRect(19, 46, 12, 6, C_WHITE);
+  tft.fillRect(22, 43, 6, 12, C_WHITE);
+  tft.setFont(&FreeSansBold9pt7b);
+  tft.setTextColor(C_WHITE);
+  tft.setCursor(38, 55);
+  tft.print(iceTab == 0 ? "ICE CONTACTS" : "MEDICAL & ADDR");
+  // Blood type badge on right
+  tft.fillRoundRect(190, 39, 36, 20, 6, C_BG);
+  drawCenteredText(ICE_BLOOD_TYPE, 208, 54, &FreeSansBold9pt7b, C_SOS);
+
+  if (iceTab == 0) {
+    // Owner strip
+    tft.fillRoundRect(10, 68, 220, 34, 8, C_CARD);
+    tft.drawRoundRect(10, 68, 220, 34, 8, C_BORDER);
+    tft.setFont(&FreeSansBold9pt7b);
+    tft.setTextColor(C_WHITE);
+    tft.setCursor(16, 83);
+    tft.print(ICE_NAME);
+    tft.setFont(nullptr);
+    tft.setTextSize(1);
+    tft.setTextColor(C_CYAN);
+    tft.setCursor(16, 90);
+    tft.print("Self: " ICE_OWN_PHONE);
+
+    // 3 Emergency Contacts card (y = 108..184)
+    tft.fillRoundRect(10, 108, 220, 76, 8, C_CARD);
+    tft.drawRoundRect(10, 108, 220, 76, 8, C_SOS_DIM);
+
+    struct ContactRow { const char *lbl; const char *num; int y; };
+    ContactRow rows[3] = {
+      { ICE_C1_LABEL, ICE_C1_PHONE, 125 },
+      { ICE_C2_LABEL, ICE_C2_PHONE, 150 },
+      { ICE_C3_LABEL, ICE_C3_PHONE, 175 },
+    };
+    for (int i = 0; i < 3; i++) {
+      tft.setFont(&FreeSansBold9pt7b);
+      tft.setTextColor(C_OK);
+      tft.setCursor(16, rows[i].y);
+      tft.print(rows[i].lbl);
+      tft.setFont(&FreeSans9pt7b);
+      tft.setTextColor(C_WHITE);
+      tft.setCursor(72, rows[i].y);
+      tft.print(rows[i].num);
+    }
+    tft.setFont(nullptr);
+  } else {
+    // Medical Info Card (y = 68..126)
+    tft.fillRoundRect(10, 68, 220, 58, 8, C_CARD);
+    tft.drawRoundRect(10, 68, 220, 58, 8, C_SOS_DIM);
+    tft.setFont(&FreeSans9pt7b);
+    tft.setTextColor(C_WHITE);
+    tft.setCursor(16, 85);
+    tft.print("Cond: " ICE_CONDITIONS "  Allg: " ICE_ALLERGIES);
+    tft.setCursor(16, 104);
+    tft.print("DOB: " ICE_DOB);
+    tft.setTextColor(C_TEXT_DIM);
+    tft.setCursor(16, 121);
+    tft.print("Stats: " ICE_BODY_STATS);
+    tft.setFont(nullptr);
+
+    // Address Card (y = 132..184)
+    tft.fillRoundRect(10, 132, 220, 52, 8, C_CARD);
+    tft.drawRoundRect(10, 132, 220, 52, 8, C_BORDER);
+    tft.setTextSize(1);
+    tft.setTextColor(C_CYAN);
+    tft.setCursor(16, 138);
+    tft.print("ADDRESS:");
+    tft.setTextColor(C_WHITE);
+    tft.setCursor(16, 150);
+    tft.print(ICE_ADDR_LINE1);
+    tft.setCursor(16, 161);
+    tft.print(ICE_ADDR_LINE2);
+    tft.setCursor(16, 172);
+    tft.print(ICE_ADDR_LINE3);
+  }
+
+  // Bottom 3-button dock: [ MED/CALL ] [ AP:OFF/ON ] [ BACK ] (y = 192..232)
+  tft.fillRoundRect(8, 192, 68, 40, 10, C_CARD);
+  tft.drawRoundRect(8, 192, 68, 40, 10, C_CYAN);
+  drawCenteredText(iceTab == 0 ? "MED" : "CALL", 42, 218, &FreeSansBold9pt7b, C_CYAN);
+
+  tft.fillRoundRect(82, 192, 82, 40, 10, helpApActive ? C_SOS : C_CARD);
+  tft.drawRoundRect(82, 192, 82, 40, 10, helpApActive ? C_WHITE : C_IDLE);
+  drawCenteredText(helpApActive ? "AP:ON" : "HELP AP", 123, 218, &FreeSansBold9pt7b, helpApActive ? C_WHITE : C_IDLE);
+
+  tft.fillRoundRect(170, 192, 62, 40, 10, C_CARD);
+  tft.drawRoundRect(170, 192, 62, 40, 10, C_WHITE);
+  drawCenteredText("BACK", 201, 218, &FreeSansBold9pt7b, C_WHITE);
 }
 
 // ---------------------------------------------------------------------------
@@ -1023,8 +1220,8 @@ void loop() {
 #endif
 
 #if HAS_WIFI_SECRETS
-  // 1b. Periodic Open Wi-Fi Auto-Retry every 3 minutes while in SOS mode
-  if (currentMode == MODE_SOS && (millis() - lastWifiSosTry >= WIFI_SOS_RETRY_MS)) {
+  // 1b. Periodic Open Wi-Fi Auto-Retry every 3 minutes while in SOS mode (skipped if HELP AP is active)
+  if (!helpApActive && currentMode == MODE_SOS && (millis() - lastWifiSosTry >= WIFI_SOS_RETRY_MS)) {
     lastWifiSosTry = millis();
     bool sent = sendInstantWifiSos();
     if (sent) {
@@ -1034,6 +1231,12 @@ void loop() {
     startBleSlot(currentMode, currentSlot);
   }
 #endif
+
+  // 1c. Service Captive Portal DNS + HTTP when HELP AP is active
+  if (helpApActive) {
+    dnsServer.processNextRequest();
+    helpWebServer.handleClient();
+  }
 
   // Periodic battery heartbeat log every 10 minutes
   static unsigned long lastLogBeat = 0;
@@ -1075,8 +1278,15 @@ void loop() {
     lastUiTouch = millis();
 
     if (currentPage == PAGE_LOCK) {
-      // Interactive Slide-to-Unlock drag handling
-      if (ty >= SLIDE_Y - 14 && ty <= SLIDE_Y + SLIDE_H + 14) {
+      // 1-tap public ICE button on Lock Screen (top-right)
+      if (!sliderDragging && tx >= 170 && ty >= 32 && ty <= 72) {
+        Serial.println("[TOUCH] ICE (from Lock Screen)");
+        iceReturnPage = PAGE_LOCK;
+        iceTab = 0;
+        currentPage = PAGE_ICE;
+        drawIcePage();
+        delay(280);
+      } else if (ty >= SLIDE_Y - 14 && ty <= SLIDE_Y + SLIDE_H + 14) {
         if (!sliderDragging && tx <= sliderKnobX + KNOB_SIZE + 20) {
           sliderDragging = true;
         }
@@ -1115,13 +1325,35 @@ void loop() {
         }
         delay(280);
       } else if (ty > 188) {
-        if (tx < 120) {
+        if (tx < 80) {
           Serial.println("[TOUCH] SIGNAL RADAR");
           runSignalRadar();
+        } else if (tx < 160) {
+          Serial.println("[TOUCH] ICE");
+          iceReturnPage = PAGE_BEACON;
+          iceTab = 0;
+          currentPage = PAGE_ICE;
+          drawIcePage();
         } else {
           Serial.println("[TOUCH] SETTINGS");
           currentPage = PAGE_SETTINGS;
           drawSettingsPage();
+        }
+        delay(280);
+      }
+    } else if (currentPage == PAGE_ICE) {
+      if (ty >= 188) {
+        if (tx < 78) {
+          iceTab = (iceTab == 0) ? 1 : 0;
+          drawIcePage();
+        } else if (tx < 166) {
+          if (helpApActive) stopHelpAp();
+          else startHelpAp();
+          drawIcePage();
+        } else {
+          currentPage = iceReturnPage;
+          if (currentPage == PAGE_LOCK) drawLockScreen();
+          else drawUi();
         }
         delay(280);
       }
