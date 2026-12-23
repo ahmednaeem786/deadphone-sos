@@ -193,7 +193,14 @@ struct RadarStats {
 static RadarStats lastRadar;
 
 static SPIClass spiLcd(FSPI);
-static Adafruit_ST7789 tft(&spiLcd, PIN_LCD_CS, PIN_LCD_DC, PIN_LCD_RST);
+static Adafruit_ST7789 lcd(&spiLcd, PIN_LCD_CS, PIN_LCD_DC, PIN_LCD_RST);
+static GFXcanvas16 *fb = nullptr;
+#define tft (*fb)
+
+static void flushDisplay() {
+  if (!fb) return;
+  lcd.drawRGBBitmap(0, 0, fb->getBuffer(), 240, 240);
+}
 
 // Distinct LSB-first static random MACs for Google Find Hub
 static const uint8_t GOOGLE_MAC_OK[6]  = {0x01, 0x00, 0x00, 0xE2, 0xD1, 0xC2};
@@ -337,7 +344,7 @@ static void drawBatteryIcon(int x, int y, int pct, bool charging) {
   tft.fillRoundRect(x + 2, y + 2, fillW, 9, 2, fillCol);
 }
 
-static void drawStatusHeader() {
+static void drawStatusHeader(bool flush = false) {
   tft.fillRect(0, 0, 240, 30, C_HEADER);
   tft.drawFastHLine(0, 30, 240, C_BORDER);
 
@@ -371,6 +378,7 @@ static void drawStatusHeader() {
     drawLightningBolt(textX - 12, 9, C_IDLE);
   }
   drawBatteryIcon(205, 9, pct, chg);
+  if (flush) flushDisplay();
 }
 
 static void drawRadioIcon(int cx, int cy, BeaconMode mode, uint16_t col) {
@@ -389,7 +397,7 @@ static void drawRadioIcon(int cx, int cy, BeaconMode mode, uint16_t col) {
 // ---------------------------------------------------------------------------
 // Hero Network Pill (updated every 5s when Google <-> Apple switches)
 // ---------------------------------------------------------------------------
-static void drawNetworkBadge(const char *toast = nullptr) {
+static void drawNetworkBadge(const char *toast = nullptr, bool flush = false) {
   // Clears & redraws the subtitle strip inside the Hero Card (y = 86..112)
   tft.fillRect(68, 86, 154, 24, C_CARD);
 
@@ -399,6 +407,7 @@ static void drawNetworkBadge(const char *toast = nullptr) {
     tft.setCursor(70, 103);
     tft.print(toast);
     tft.setFont(nullptr);
+    if (flush) flushDisplay();
     return;
   }
 
@@ -409,6 +418,7 @@ static void drawNetworkBadge(const char *toast = nullptr) {
     tft.setCursor(78, 103);
     tft.print("BLE OFF");
     tft.setFont(nullptr);
+    if (flush) flushDisplay();
     return;
   }
 
@@ -425,6 +435,7 @@ static void drawNetworkBadge(const char *toast = nullptr) {
   uint16_t pwrCol = (currentMode == MODE_SOS) ? C_SOS : (currentMode == MODE_TAG ? C_CYAN : C_TEXT_DIM);
   tft.fillRoundRect(158, 88, 60, 20, 6, C_CARD_DARK);
   drawCenteredText(pwrTxt, 188, 103, &FreeSans9pt7b, pwrCol);
+  if (flush) flushDisplay();
 }
 
 // ---------------------------------------------------------------------------
@@ -456,6 +467,7 @@ static void drawSliderTrack(int knobX) {
   tft.drawLine(cx - 3, cy - 6, cx + 4, cy,     C_BG);
   tft.drawLine(cx + 3, cy,     cx - 4, cy + 6, C_BG);
   tft.drawLine(cx + 4, cy,     cx - 3, cy + 6, C_BG);
+  flushDisplay();
 }
 
 static void drawLockScreen() {
@@ -561,6 +573,7 @@ static void drawUi(const char *toast = nullptr) {
   tft.fillRoundRect(162, 192, 70, 40, 10, C_CARD);
   tft.drawRoundRect(162, 192, 70, 40, 10, C_BORDER);
   drawCenteredText("SETUP", 197, 218, &FreeSansBold9pt7b, C_WHITE);
+  flushDisplay();
 }
 
 // ---------------------------------------------------------------------------
@@ -767,6 +780,7 @@ static void drawIcePage() {
   tft.fillRoundRect(170, 192, 62, 40, 10, C_CARD);
   tft.drawRoundRect(170, 192, 62, 40, 10, C_WHITE);
   drawCenteredText("BACK", 201, 218, &FreeSansBold9pt7b, C_WHITE);
+  flushDisplay();
 }
 
 // ---------------------------------------------------------------------------
@@ -784,6 +798,7 @@ static void drawRadarPage(bool scanning) {
     tft.drawLine(120, 56, 120, 180, C_BORDER);
     tft.fillCircle(120, 118, 5, C_CYAN);
     drawCenteredText("SCANNING RF...", 120, 206, &FreeSansBold12pt7b, C_CYAN);
+    flushDisplay();
     return;
   }
 
@@ -831,6 +846,7 @@ static void drawRadarPage(bool scanning) {
   tft.fillRoundRect(124, 192, 104, 40, 10, C_CARD);
   tft.drawRoundRect(124, 192, 104, 40, 10, C_WHITE);
   drawCenteredText("BACK", 176, 218, &FreeSansBold9pt7b, C_WHITE);
+  flushDisplay();
 }
 
 // ---------------------------------------------------------------------------
@@ -889,6 +905,7 @@ static void drawSettingsPage() {
   tft.fillRoundRect(162, 198, 68, 36, 10, C_CARD);
   tft.drawRoundRect(162, 198, 68, 36, 10, C_WHITE);
   drawCenteredText("BACK", 196, 222, &FreeSansBold9pt7b, C_WHITE);
+  flushDisplay();
 }
 
 // ---------------------------------------------------------------------------
@@ -991,6 +1008,7 @@ static void drawPinPage() {
       drawCenteredText(keys[idx], x + 34, y + 23, &FreeSansBold9pt7b, txt);
     }
   }
+  flushDisplay();
 }
 
 static void drawTotpPage() {
@@ -1060,6 +1078,7 @@ static void drawTotpPage() {
   tft.fillRoundRect(162, 192, 70, 40, 10, C_CARD);
   tft.drawRoundRect(162, 192, 70, 40, 10, C_WHITE);
   drawCenteredText("BACK", 197, 218, &FreeSansBold9pt7b, C_WHITE);
+  flushDisplay();
 }
 
 // ---------------------------------------------------------------------------
@@ -1498,10 +1517,11 @@ static void enterClockReserveDeepSleep() {
     drawCenteredText("LOW BATTERY (<=5%)", 120, 106, &FreeSansBold9pt7b, C_SOS);
     drawCenteredText("CLOCK RESERVE SLEEP", 120, 134, &FreeSansBold9pt7b, C_CYAN);
     drawCenteredText("RTC kept alive for 2FA", 120, 162, &FreeSans9pt7b, C_TEXT_DIM);
+    flushDisplay();
     delay(1500);
   }
   applyBacklight(false);
-  tft.enableDisplay(false);
+  lcd.enableDisplay(false);
 
   // Latch BAT_EN (GPIO 2) HIGH in RTC domain so battery keeps powering the RTC in deep sleep
   gpio_hold_en(static_cast<gpio_num_t>(PIN_BAT_EN));
@@ -1558,10 +1578,13 @@ void setup() {
   Serial.printf("[TOUCH] CST816 (0x15) init err=%u (%s)\n",
                 tpErr, tpErr == 0 ? "DETECTED!" : "NOT FOUND");
 
-  // Init ST7789 240x240 IPS LCD
+  // Init ST7789 240x240 IPS LCD @ 80MHz SPI + 115KB off-screen double-buffer (zero flicker!)
   spiLcd.begin(PIN_LCD_SCLK, -1, PIN_LCD_MOSI, PIN_LCD_CS);
-  tft.init(240, 240);
-  tft.setRotation(0);
+  lcd.init(240, 240);
+  lcd.setRotation(0);
+  lcd.setSPISpeed(80000000);
+  fb = new GFXcanvas16(240, 240);
+  if (fb) fb->fillScreen(C_BG);
 
   LittleFS.begin(true);
   initSdLogger();
@@ -1634,7 +1657,7 @@ void loop() {
     lastSlotSwitch = millis();
     currentSlot = (currentSlot == SLOT_GOOGLE) ? SLOT_APPLE : SLOT_GOOGLE;
     startBleSlot(currentMode, currentSlot);
-    if (screenOn && currentPage == PAGE_BEACON) drawNetworkBadge();
+    if (screenOn && currentPage == PAGE_BEACON) drawNetworkBadge(nullptr, true);
   }
 #endif
 
@@ -1645,7 +1668,7 @@ void loop() {
     bool sent = sendInstantWifiSos();
     if (sent) {
       logEvent("[WIFI] Periodic SOS email SENT!");
-      if (screenOn && currentPage == PAGE_BEACON) drawNetworkBadge("Wi-Fi SOS SENT!");
+      if (screenOn && currentPage == PAGE_BEACON) drawNetworkBadge("Wi-Fi SOS SENT!", true);
     }
     startBleSlot(currentMode, currentSlot);
   }
@@ -1676,7 +1699,7 @@ void loop() {
       else if (curMv + 15 <= lastBatMvSample) batRisingFlag = false;
     }
     if (curMv > 0) lastBatMvSample = curMv;
-    if (screenOn) drawStatusHeader();
+    if (screenOn) drawStatusHeader(true);
 
     // Debounced 5% low-battery guard (2 consecutive 15s checks while NOT charging)
     static uint8_t lowBatStrikes = 0;
@@ -1961,6 +1984,7 @@ void loop() {
       Serial.println("[BTN] Powering off...");
       tft.fillScreen(C_BG);
       drawCenteredText("POWERING OFF", 120, 126, &FreeSansBold12pt7b, C_WHITE);
+      flushDisplay();
       delay(600);
       applyBacklight(false);
       digitalWrite(PIN_BAT_EN, LOW);

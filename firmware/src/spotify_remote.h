@@ -1,6 +1,6 @@
 #pragma once
 // Pocket Wi-Fi Spotify Remote for Waveshare ESP32-S3-Touch-LCD-1.54
-// Included by main.cpp after UI/Wi-Fi/Logger globals.
+// Included by main.cpp after UI/Wi-Fi/Logger globals & flushDisplay().
 
 #include <ArduinoJson.h>
 #include <HTTPClient.h>
@@ -39,7 +39,8 @@ struct SpTrack {
   String artist;
 };
 
-static constexpr uint16_t C_SPOTIFY = 0x1DC9;  // Spotify Green (#1DB954)
+static constexpr uint16_t C_SPOTIFY     = 0x1DC9;  // Spotify Green (#1DB954)
+static constexpr uint16_t C_SPOTIFY_DIM = 0x0963;  // Deep Spotify green tint
 
 static SpotifyView spView         = SP_NOW_PLAYING;
 static bool   spWifiReady         = false;
@@ -74,6 +75,14 @@ static String spTrunc(const String &s, size_t maxLen) {
   return s.substring(0, maxLen - 2) + "..";
 }
 
+static String spFmtTime(long ms) {
+  if (ms < 0) ms = 0;
+  long s = ms / 1000;
+  char buf[12];
+  snprintf(buf, sizeof(buf), "%ld:%02ld", s / 60, s % 60);
+  return String(buf);
+}
+
 static String spBase64(const String &s) {
   static const char *tbl = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
   String out;
@@ -91,9 +100,14 @@ static String spBase64(const String &s) {
 static void drawSpotifyLoading(const char *msg) {
   tft.fillScreen(C_BG);
   drawStatusHeader();
-  tft.fillCircle(120, 102, 22, C_SPOTIFY);
-  drawCenteredText("SPOTIFY", 120, 148, &FreeSansBold12pt7b, C_SPOTIFY);
-  drawCenteredText(msg, 120, 174, &FreeSans9pt7b, C_TEXT_DIM);
+  tft.fillCircle(120, 96, 26, C_SPOTIFY_DIM);
+  tft.drawCircle(120, 96, 26, C_SPOTIFY);
+  tft.fillCircle(120, 96, 16, C_SPOTIFY);
+  // Mini play triangle inside emblem
+  tft.fillTriangle(116, 88, 116, 104, 129, 96, C_BG);
+  drawCenteredText("SPOTIFY REMOTE", 120, 146, &FreeSansBold9pt7b, C_SPOTIFY);
+  drawCenteredText(msg, 120, 172, &FreeSans9pt7b, C_TEXT_DIM);
+  flushDisplay();
 }
 
 static bool spConnectWifi() {
@@ -108,7 +122,6 @@ static bool spConnectWifi() {
   WiFi.disconnect(true);
   delay(80);
 
-  // Scan once and match against SAVED_WIFIS[] by strongest RSSI
   int n = WiFi.scanNetworks(false, false);
   int bestIdx = -1;
   int bestRssi = -999;
@@ -135,7 +148,6 @@ static bool spConnectWifi() {
       spWifiReady = true;
       Serial.printf("[SPOTIFY] Wi-Fi connected: %s (%s)\n",
                     SAVED_WIFIS[bestIdx].ssid, WiFi.localIP().toString().c_str());
-      // Bonus: sync UTC via NTP if clock isn't set yet
       if (time(nullptr) < 1700000000) {
         configTime(0, 0, "pool.ntp.org", "time.google.com");
       }
@@ -147,9 +159,9 @@ static bool spConnectWifi() {
   return false;
 }
 
-static bool spRefreshAccessToken() {
+static bool spRefreshAccessToken(bool force = false) {
 #if HAS_SPOTIFY_SECRETS
-  if (spAccessToken.length() > 0 && millis() < spTokenExpMs) return true;
+  if (!force && spAccessToken.length() > 0 && millis() < spTokenExpMs) return true;
   if (!spConnectWifi()) return false;
 
   drawSpotifyLoading("Authorizing...");
@@ -185,12 +197,13 @@ static bool spRefreshAccessToken() {
   Serial.println("[SPOTIFY] Access token refreshed!");
   return spAccessToken.length() > 0;
 #else
+  (void)force;
   return false;
 #endif
 }
 
-static int spApiRequest(const char *method, const String &path, const String &body, String &outPayload) {
-  if (!spRefreshAccessToken()) return -1;
+static int spApiRequest(const char *method, const String &path, const String &body, String &outPayload, bool retry401 = true) {
+  if (!spRefreshAccessToken(false)) return -1;
   WiFiClientSecure client;
   client.setInsecure();
   HTTPClient http;
@@ -198,7 +211,13 @@ static int spApiRequest(const char *method, const String &path, const String &bo
   if (!http.begin(client, "https://api.spotify.com/v1" + path)) return -2;
 
   http.addHeader("Authorization", "Bearer " + spAccessToken);
-  if (body.length() > 0) http.addHeader("Content-Type", "application/json");
+  bool isWrite = (strcmp(method, "PUT") == 0 || strcmp(method, "POST") == 0);
+  if (body.length() > 0) {
+    http.addHeader("Content-Type", "application/json");
+  } else if (isWrite) {
+    // Spotify returns HTTP 411 Length Required if PUT/POST omits Content-Length: 0
+    http.addHeader("Content-Length", "0");
+  }
 
   int code = -1;
   if (strcmp(method, "GET") == 0)       code = http.GET();
@@ -207,49 +226,26 @@ static int spApiRequest(const char *method, const String &path, const String &bo
 
   if (code > 0) outPayload = http.getString();
   http.end();
+
+  if (code == 401 && retry401) {
+    spAccessToken = "";
+    if (spRefreshAccessToken(true)) {
+      return spApiRequest(method, path, body, outPayload, false);
+    }
+  }
+  if (isWrite) {
+    Serial.printf("[SPOTIFY] %s %s -> HTTP %d\n", method, path.c_str(), code);
+  }
   return code;
 }
 
-static void spFetchNowPlaying() {
-  String resp;
-  int code = spApiRequest("GET", "/me/player", "", resp);
-  if (code == 204) {
-    spIsPlaying = false;
-    spTrackTitle = "Nothing Playing";
-    spTrackArtist = "Tap LIB or DEV to start";
-    spProgressMs = 0;
-    spDurationMs = 0;
-    return;
-  }
-  if (code != 200) return;
-
-  JsonDocument filter;
-  filter["is_playing"] = true;
-  filter["progress_ms"] = true;
-  filter["device"]["id"] = true;
-  filter["device"]["name"] = true;
-  filter["device"]["volume_percent"] = true;
-  filter["item"]["name"] = true;
-  filter["item"]["duration_ms"] = true;
-  filter["item"]["artists"][0]["name"] = true;
-
-  JsonDocument doc;
-  if (deserializeJson(doc, resp, DeserializationOption::Filter(filter)) != DeserializationError::Ok) return;
-
-  spIsPlaying     = doc["is_playing"] | false;
-  spProgressMs    = doc["progress_ms"] | 0;
-  spDurationMs    = doc["item"]["duration_ms"] | 0;
-  spTrackTitle    = doc["item"]["name"] | "Unknown Track";
-  spTrackArtist   = doc["item"]["artists"][0]["name"] | "Unknown Artist";
-  if (!doc["device"]["id"].isNull()) {
-    spActiveDevId   = doc["device"]["id"].as<String>();
-    spActiveDevName = doc["device"]["name"] | "Device";
-    spVolumePct     = doc["device"]["volume_percent"] | spVolumePct;
-  }
+static String spWithDevice(const String &basePath) {
+  if (spActiveDevId.length() == 0) return basePath;
+  return basePath + (basePath.indexOf('?') >= 0 ? "&device_id=" : "?device_id=") + spActiveDevId;
 }
 
-static void spFetchDevices() {
-  drawSpotifyLoading("Loading devices...");
+static void spFetchDevices(bool showLoader = true) {
+  if (showLoader) drawSpotifyLoading("Loading devices...");
   String resp;
   int code = spApiRequest("GET", "/me/player/devices", "", resp);
   spDeviceCount = 0;
@@ -279,6 +275,50 @@ static void spFetchDevices() {
       spVolumePct     = spDevices[spDeviceCount].volume;
     }
     spDeviceCount++;
+  }
+  if (spActiveDevId.length() == 0 && spDeviceCount > 0) {
+    spActiveDevId   = spDevices[0].id;
+    spActiveDevName = spDevices[0].name;
+    spVolumePct     = spDevices[0].volume;
+  }
+}
+
+static void spFetchNowPlaying() {
+  String resp;
+  int code = spApiRequest("GET", "/me/player", "", resp);
+  if (code == 204) {
+    spIsPlaying = false;
+    spTrackTitle = "Nothing Playing";
+    spTrackArtist = "Tap LIB or DEV to start";
+    spProgressMs = 0;
+    spDurationMs = 0;
+    if (spActiveDevId.length() == 0) spFetchDevices(false);
+    return;
+  }
+  if (code != 200) return;
+
+  JsonDocument filter;
+  filter["is_playing"] = true;
+  filter["progress_ms"] = true;
+  filter["device"]["id"] = true;
+  filter["device"]["name"] = true;
+  filter["device"]["volume_percent"] = true;
+  filter["item"]["name"] = true;
+  filter["item"]["duration_ms"] = true;
+  filter["item"]["artists"][0]["name"] = true;
+
+  JsonDocument doc;
+  if (deserializeJson(doc, resp, DeserializationOption::Filter(filter)) != DeserializationError::Ok) return;
+
+  spIsPlaying     = doc["is_playing"] | false;
+  spProgressMs    = doc["progress_ms"] | 0;
+  spDurationMs    = doc["item"]["duration_ms"] | 0;
+  spTrackTitle    = doc["item"]["name"] | "Unknown Track";
+  spTrackArtist   = doc["item"]["artists"][0]["name"] | "Unknown Artist";
+  if (!doc["device"]["id"].isNull()) {
+    spActiveDevId   = doc["device"]["id"].as<String>();
+    spActiveDevName = doc["device"]["name"] | "Device";
+    spVolumePct     = doc["device"]["volume_percent"] | spVolumePct;
   }
 }
 
@@ -344,12 +384,10 @@ static void spFetchTracks(bool likedSongs, const String &playlistId, const Strin
 }
 
 static void spPlayUri(const String &bodyJson) {
-  String path = "/me/player/play";
-  if (spActiveDevId.length() > 0) path += "?device_id=" + spActiveDevId;
+  if (spActiveDevId.length() == 0) spFetchDevices(false);
   String resp;
-  int code = spApiRequest("PUT", path, bodyJson, resp);
-  Serial.printf("[SPOTIFY] Play HTTP %d\n", code);
-  delay(250);
+  spApiRequest("PUT", spWithDevice("/me/player/play"), bodyJson, resp);
+  delay(220);
   spFetchNowPlaying();
 }
 
@@ -358,56 +396,76 @@ static void drawSpotifyPage() {
   drawStatusHeader();
 
   if (spView == SP_NOW_PLAYING) {
-    // Active device strip (y = 35..57)
-    tft.fillRoundRect(10, 35, 220, 22, 6, C_CARD);
-    tft.fillCircle(22, 46, 4, spWifiReady ? C_SPOTIFY : C_SOS);
+    // Active device pill (y = 34..56)
+    tft.fillRoundRect(10, 34, 220, 22, 6, C_CARD);
+    tft.drawRoundRect(10, 34, 220, 22, 6, spIsPlaying ? C_SPOTIFY_DIM : C_BORDER);
+    tft.fillCircle(22, 45, 4, spIsPlaying ? C_SPOTIFY : C_IDLE);
     tft.setFont(&FreeSansBold9pt7b);
-    tft.setTextColor(C_SPOTIFY);
-    tft.setCursor(32, 51);
+    tft.setTextColor(spIsPlaying ? C_SPOTIFY : C_TEXT_DIM);
+    tft.setCursor(32, 50);
     tft.print(spTrunc(spActiveDevName, 18));
     tft.setFont(nullptr);
 
-    // Track card (y = 63..126)
-    tft.fillRoundRect(10, 63, 220, 63, 10, C_CARD);
-    tft.drawRoundRect(10, 63, 220, 63, 10, C_BORDER);
-    drawCenteredText(spTrunc(spTrackTitle, 19).c_str(), 120, 86, &FreeSansBold9pt7b, C_WHITE);
-    drawCenteredText(spTrunc(spTrackArtist, 22).c_str(), 120, 105, &FreeSans9pt7b, C_CYAN);
+    // Track Hero Card (y = 60..128)
+    tft.fillRoundRect(10, 60, 220, 68, 10, C_CARD);
+    tft.drawRoundRect(10, 60, 220, 68, 10, spIsPlaying ? C_SPOTIFY : C_BORDER);
+    drawCenteredText(spTrunc(spTrackTitle, 19).c_str(), 120, 82, &FreeSansBold9pt7b, C_WHITE);
+    drawCenteredText(spTrunc(spTrackArtist, 22).c_str(), 120, 100, &FreeSans9pt7b, C_CYAN);
 
-    // Progress bar (y = 114..120)
-    tft.fillRoundRect(20, 114, 200, 6, 3, C_CARD_DARK);
+    // Progress bar + timestamps (y = 108..124)
+    tft.fillRoundRect(20, 108, 200, 5, 2, C_CARD_DARK);
     if (spDurationMs > 0) {
       int pw = static_cast<int>((spProgressMs * 200LL) / spDurationMs);
       if (pw < 4) pw = 4;
       if (pw > 200) pw = 200;
-      tft.fillRoundRect(20, 114, pw, 6, 3, C_SPOTIFY);
+      tft.fillRoundRect(20, 108, pw, 5, 2, C_SPOTIFY);
+      tft.fillCircle(20 + pw, 110, 3, C_WHITE);
+    }
+    tft.setFont(nullptr);
+    tft.setTextSize(1);
+    tft.setTextColor(C_TEXT_DIM);
+    tft.setCursor(20, 117);
+    tft.print(spFmtTime(spProgressMs));
+    String durStr = spFmtTime(spDurationMs);
+    tft.setCursor(220 - static_cast<int>(durStr.length()) * 6, 117);
+    tft.print(durStr);
+
+    // Vector Transport Controls: [ |< ] [ PLAY/PAUSE ] [ >| ] (y = 132..166)
+    tft.fillRoundRect(10, 132, 62, 34, 8, C_CARD);
+    tft.drawRoundRect(10, 132, 62, 34, 8, C_BORDER);
+    // Prev icon: vertical bar + left triangle
+    tft.fillRect(32, 142, 3, 14, C_WHITE);
+    tft.fillTriangle(48, 142, 48, 156, 36, 149, C_WHITE);
+
+    tft.fillRoundRect(78, 132, 84, 34, 8, spIsPlaying ? C_SPOTIFY : C_SPOTIFY_DIM);
+    tft.drawRoundRect(78, 132, 84, 34, 8, C_SPOTIFY);
+    if (spIsPlaying) {
+      // Pause icon (two bars)
+      tft.fillRoundRect(111, 141, 6, 16, 2, C_BG);
+      tft.fillRoundRect(123, 141, 6, 16, 2, C_BG);
+    } else {
+      // Play triangle
+      tft.fillTriangle(114, 140, 114, 158, 130, 149, C_SPOTIFY);
     }
 
-    // Transport controls: [ << ] [ PLAY/PAUSE ] [ >> ] (y = 132..166)
-    tft.fillRoundRect(10, 132, 64, 34, 8, C_CARD);
-    tft.drawRoundRect(10, 132, 64, 34, 8, C_BORDER);
-    drawCenteredText("<<", 42, 155, &FreeSansBold9pt7b, C_WHITE);
+    tft.fillRoundRect(168, 132, 62, 34, 8, C_CARD);
+    tft.drawRoundRect(168, 132, 62, 34, 8, C_BORDER);
+    // Next icon: right triangle + vertical bar
+    tft.fillTriangle(192, 142, 192, 156, 204, 149, C_WHITE);
+    tft.fillRect(205, 142, 3, 14, C_WHITE);
 
-    tft.fillRoundRect(80, 132, 80, 34, 8, spIsPlaying ? C_SPOTIFY : C_CARD);
-    tft.drawRoundRect(80, 132, 80, 34, 8, C_SPOTIFY);
-    drawCenteredText(spIsPlaying ? "PAUSE" : "PLAY", 120, 155, &FreeSansBold9pt7b,
-                     spIsPlaying ? C_BG : C_SPOTIFY);
+    // Volume bar: [ - ]  [====   ] XX%  [ + ] (y = 170..195)
+    tft.fillRoundRect(10, 170, 46, 25, 6, C_CARD_DARK);
+    tft.drawRoundRect(10, 170, 46, 25, 6, C_BORDER);
+    drawCenteredText("-", 33, 188, &FreeSansBold12pt7b, C_WHITE);
 
-    tft.fillRoundRect(166, 132, 64, 34, 8, C_CARD);
-    tft.drawRoundRect(166, 132, 64, 34, 8, C_BORDER);
-    drawCenteredText(">>", 198, 155, &FreeSansBold9pt7b, C_WHITE);
+    tft.fillRoundRect(62, 178, 116, 8, 4, C_CARD_DARK);
+    int vw = map(spVolumePct, 0, 100, 4, 116);
+    tft.fillRoundRect(62, 178, vw, 8, 4, C_CYAN);
 
-    // Volume bar: [ V- ]  VOL XX%  [ V+ ] (y = 171..195)
-    tft.fillRoundRect(10, 171, 56, 24, 6, C_CARD_DARK);
-    tft.drawRoundRect(10, 171, 56, 24, 6, C_BORDER);
-    drawCenteredText("V-", 38, 188, &FreeSansBold9pt7b, C_WHITE);
-
-    char vBuf[16];
-    snprintf(vBuf, sizeof(vBuf), "VOL %d%%", spVolumePct);
-    drawCenteredText(vBuf, 120, 188, &FreeSans9pt7b, C_TEXT_DIM);
-
-    tft.fillRoundRect(174, 171, 56, 24, 6, C_CARD_DARK);
-    tft.drawRoundRect(174, 171, 56, 24, 6, C_BORDER);
-    drawCenteredText("V+", 202, 188, &FreeSansBold9pt7b, C_WHITE);
+    tft.fillRoundRect(184, 170, 46, 25, 6, C_CARD_DARK);
+    tft.drawRoundRect(184, 170, 46, 25, 6, C_BORDER);
+    drawCenteredText("+", 207, 188, &FreeSansBold12pt7b, C_WHITE);
 
     // Bottom dock: [ LIB ] [ DEV ] [ BACK ] (y = 200..234)
     tft.fillRoundRect(10, 200, 68, 34, 8, C_CARD);
@@ -431,7 +489,7 @@ static void drawSpotifyPage() {
       for (int i = 0; i < shown; i++) {
         int y = 58 + i * 34;
         bool act = spDevices[i].active || (spDevices[i].id == spActiveDevId);
-        tft.fillRoundRect(10, y, 220, 30, 8, act ? C_OK_DIM : C_CARD);
+        tft.fillRoundRect(10, y, 220, 30, 8, act ? C_SPOTIFY_DIM : C_CARD);
         tft.drawRoundRect(10, y, 220, 30, 8, act ? C_SPOTIFY : C_BORDER);
         tft.setFont(&FreeSansBold9pt7b);
         tft.setTextColor(act ? C_SPOTIFY : C_WHITE);
@@ -449,13 +507,13 @@ static void drawSpotifyPage() {
     drawCenteredText("BACK", 177, 223, &FreeSansBold9pt7b, C_WHITE);
   } else if (spView == SP_LIBRARY) {
     drawCenteredText("LIBRARY & PLAYLISTS", 120, 50, &FreeSansBold9pt7b, C_SPOTIFY);
-    int totalItems = spPlaylistCount + 1;  // index 0 = Liked Songs
+    int totalItems = spPlaylistCount + 1;
     for (int row = 0; row < 3; row++) {
       int idx = spLibOffset + row;
       if (idx >= totalItems) break;
       int y = 58 + row * 44;
       bool isLiked = (idx == 0);
-      tft.fillRoundRect(10, y, 220, 38, 8, isLiked ? C_OK_DIM : C_CARD);
+      tft.fillRoundRect(10, y, 220, 38, 8, isLiked ? C_SPOTIFY_DIM : C_CARD);
       tft.drawRoundRect(10, y, 220, 38, 8, isLiked ? C_SPOTIFY : C_BORDER);
       tft.setFont(&FreeSansBold9pt7b);
       tft.setTextColor(isLiked ? C_SPOTIFY : C_WHITE);
@@ -463,7 +521,6 @@ static void drawSpotifyPage() {
       tft.print(isLiked ? "* LIKED SONGS" : spTrunc(spPlaylists[idx - 1].name, 19));
       tft.setFont(nullptr);
     }
-    // Bottom dock: [ UP ] [ DN ] [ BACK ]
     tft.fillRoundRect(10, 200, 68, 34, 8, C_CARD);
     tft.drawRoundRect(10, 200, 68, 34, 8, C_CYAN);
     drawCenteredText("UP", 44, 223, &FreeSansBold9pt7b, C_CYAN);
@@ -476,7 +533,6 @@ static void drawSpotifyPage() {
     tft.drawRoundRect(162, 200, 68, 34, 8, C_WHITE);
     drawCenteredText("BACK", 196, 223, &FreeSansBold9pt7b, C_WHITE);
   } else if (spView == SP_TRACKS) {
-    // Header: list title + optional PLAY ALL pill
     tft.setFont(&FreeSansBold9pt7b);
     tft.setTextColor(C_SPOTIFY);
     tft.setCursor(12, 50);
@@ -516,11 +572,12 @@ static void drawSpotifyPage() {
     tft.drawRoundRect(162, 200, 68, 34, 8, C_WHITE);
     drawCenteredText("BACK", 196, 223, &FreeSansBold9pt7b, C_WHITE);
   }
+  flushDisplay();
 }
 
 static void openSpotifyRemote() {
   spView = SP_NOW_PLAYING;
-  if (spConnectWifi() && spRefreshAccessToken()) {
+  if (spConnectWifi() && spRefreshAccessToken(false)) {
     spFetchNowPlaying();
     spLastPollMs = millis();
   } else {
@@ -540,27 +597,36 @@ static void closeSpotifyRemote() {
 }
 
 static bool handleSpotifyTouch(int16_t tx, int16_t ty) {
-  // Returns true if user exited Spotify Remote back to Dashboard
   if (spView == SP_NOW_PLAYING) {
     if (ty >= 130 && ty <= 168) {
       String resp;
+      if (spActiveDevId.length() == 0) spFetchDevices(false);
       if (tx < 76) {
-        spApiRequest("POST", "/me/player/previous", "", resp);
+        spApiRequest("POST", spWithDevice("/me/player/previous"), "", resp);
       } else if (tx < 164) {
-        spApiRequest("PUT", spIsPlaying ? "/me/player/pause" : "/me/player/play", "", resp);
-        spIsPlaying = !spIsPlaying;
+        bool wantPlay = !spIsPlaying;
+        // Optimistic instant visual toggle before network round-trip
+        spIsPlaying = wantPlay;
+        drawSpotifyPage();
+        if (wantPlay) {
+          spApiRequest("PUT", spWithDevice("/me/player/play"), "{}", resp);
+        } else {
+          spApiRequest("PUT", spWithDevice("/me/player/pause"), "", resp);
+        }
       } else {
-        spApiRequest("POST", "/me/player/next", "", resp);
+        spApiRequest("POST", spWithDevice("/me/player/next"), "", resp);
       }
-      delay(250);
+      delay(220);
       spFetchNowPlaying();
+      spLastPollMs = millis();
       drawSpotifyPage();
     } else if (ty >= 169 && ty <= 197) {
-      if (tx < 80) spVolumePct = (spVolumePct >= 10) ? (spVolumePct - 10) : 0;
-      else if (tx > 160) spVolumePct = (spVolumePct <= 90) ? (spVolumePct + 10) : 100;
+      if (tx < 70) spVolumePct = (spVolumePct >= 10) ? (spVolumePct - 10) : 0;
+      else if (tx > 170) spVolumePct = (spVolumePct <= 90) ? (spVolumePct + 10) : 100;
+      else return false;
+      drawSpotifyPage();  // Optimistic instant volume bar update
       String resp;
-      spApiRequest("PUT", "/me/player/volume?volume_percent=" + String(spVolumePct), "", resp);
-      drawSpotifyPage();
+      spApiRequest("PUT", spWithDevice("/me/player/volume?volume_percent=" + String(spVolumePct)), "", resp);
     } else if (ty >= 198) {
       if (tx < 82) {
         spView = SP_LIBRARY;
@@ -568,7 +634,7 @@ static bool handleSpotifyTouch(int16_t tx, int16_t ty) {
         drawSpotifyPage();
       } else if (tx < 158) {
         spView = SP_DEVICES;
-        spFetchDevices();
+        spFetchDevices(true);
         drawSpotifyPage();
       } else {
         closeSpotifyRemote();
@@ -581,17 +647,19 @@ static bool handleSpotifyTouch(int16_t tx, int16_t ty) {
       if (row >= 0 && row < spDeviceCount) {
         spActiveDevId   = spDevices[row].id;
         spActiveDevName = spDevices[row].name;
+        spVolumePct     = spDevices[row].volume;
         String resp;
         spApiRequest("PUT", "/me/player",
                      "{\"device_ids\":[\"" + spActiveDevId + "\"],\"play\":true}", resp);
         spView = SP_NOW_PLAYING;
-        delay(300);
+        delay(280);
         spFetchNowPlaying();
+        spLastPollMs = millis();
         drawSpotifyPage();
       }
     } else if (ty >= 198) {
       if (tx < 120) {
-        spFetchDevices();
+        spFetchDevices(true);
         drawSpotifyPage();
       } else {
         spView = SP_NOW_PLAYING;
@@ -629,6 +697,7 @@ static bool handleSpotifyTouch(int16_t tx, int16_t ty) {
     if (ty >= 32 && ty <= 58 && tx >= 150 && spCurListUri.length() > 0) {
       spPlayUri("{\"context_uri\":\"" + spCurListUri + "\"}");
       spView = SP_NOW_PLAYING;
+      spLastPollMs = millis();
       drawSpotifyPage();
     } else if (ty >= 60 && ty <= 192) {
       int row = (ty - 60) / 44;
@@ -636,6 +705,7 @@ static bool handleSpotifyTouch(int16_t tx, int16_t ty) {
       if (row >= 0 && row < 3 && idx < spTrackCount) {
         spPlayUri("{\"uris\":[\"" + spTracks[idx].uri + "\"]}");
         spView = SP_NOW_PLAYING;
+        spLastPollMs = millis();
         drawSpotifyPage();
       }
     } else if (ty >= 198) {
