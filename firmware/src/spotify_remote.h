@@ -404,7 +404,7 @@ static void drawSpotifyPage() {
     drawCenteredText("SPOTIFY REMOTE", 120, 126, &FreeSansBold9pt7b, C_WHITE);
     drawCenteredText("Controls phone & laptop", 120, 144, &FreeSans9pt7b, C_TEXT_DIM);
 
-    tft.fillRoundRect(20, 158, 200, 56, 12, C_SPOTIFY);
+    tft.fillRoundRect(20, 158, 200, 56, 26, C_SPOTIFY);
     drawCenteredText("CONNECT SPOTIFY", 120, 192, &FreeSansBold9pt7b, C_BG);
     drawTileDots(1, C_SPOTIFY);
     flushDisplay();
@@ -413,79 +413,74 @@ static void drawSpotifyPage() {
 
   if (spView == SP_NOW_PLAYING) {
     // Active device pill (y = 33..53)
-    tft.fillRoundRect(10, 33, 220, 20, 6, C_CARD);
-    tft.drawRoundRect(10, 33, 220, 20, 6, spIsPlaying ? C_SPOTIFY_DIM : C_BORDER);
-    tft.fillCircle(21, 43, 4, spIsPlaying ? C_SPOTIFY : C_IDLE);
+    tft.fillRoundRect(10, 33, 220, 20, 10, C_CARD);
+    tft.fillCircle(22, 43, 4, spIsPlaying ? C_SPOTIFY : C_IDLE);
     tft.setFont(&FreeSansBold9pt7b);
     tft.setTextColor(spIsPlaying ? C_SPOTIFY : C_TEXT_DIM);
-    tft.setCursor(31, 48);
+    tft.setCursor(32, 48);
     tft.print(spTrunc(spActiveDevName, 18));
     tft.setFont(nullptr);
 
-    // Track Hero Card (y = 57..119)
-    tft.fillRoundRect(10, 57, 220, 62, 10, C_CARD);
-    tft.drawRoundRect(10, 57, 220, 62, 10, spIsPlaying ? C_SPOTIFY : C_BORDER);
+    // One UI Squircle Track Hero Card (y = 57..119, r = 18)
+    tft.fillRoundRect(10, 57, 220, 62, 18, C_CARD);
+    tft.drawRoundRect(10, 57, 220, 62, 18, spIsPlaying ? C_SPOTIFY_DIM : C_BORDER);
     drawCenteredText(spTrunc(spTrackTitle, 19).c_str(), 120, 77, &FreeSansBold9pt7b, C_WHITE);
     drawCenteredText(spTrunc(spTrackArtist, 22).c_str(), 120, 94, &FreeSans9pt7b, C_CYAN);
 
     // Progress bar + timestamps (y = 101..115)
-    tft.fillRoundRect(20, 101, 200, 5, 2, C_CARD_DARK);
+    tft.fillRoundRect(22, 101, 196, 5, 2, C_CARD_DARK);
     if (spDurationMs > 0) {
-      int pw = static_cast<int>((spProgressMs * 200LL) / spDurationMs);
+      int pw = static_cast<int>((spProgressMs * 196LL) / spDurationMs);
       if (pw < 4) pw = 4;
-      if (pw > 200) pw = 200;
-      tft.fillRoundRect(20, 101, pw, 5, 2, C_SPOTIFY);
-      tft.fillCircle(20 + pw, 103, 3, C_WHITE);
+      if (pw > 196) pw = 196;
+      tft.fillRoundRect(22, 101, pw, 5, 2, C_SPOTIFY);
+      tft.fillCircle(22 + pw, 103, 3, C_WHITE);
     }
     tft.setFont(nullptr);
     tft.setTextSize(1);
     tft.setTextColor(C_TEXT_DIM);
-    tft.setCursor(20, 109);
+    tft.setCursor(22, 109);
     tft.print(spFmtTime(spProgressMs));
     String durStr = spFmtTime(spDurationMs);
-    tft.setCursor(220 - static_cast<int>(durStr.length()) * 6, 109);
+    tft.setCursor(218 - static_cast<int>(durStr.length()) * 6, 109);
     tft.print(durStr);
 
-    // BIG Vector Transport Controls: [ |< ] [ PLAY/PAUSE ] [ >| ] (y = 123..165, 42px tall!)
-    tft.fillRoundRect(10, 123, 66, 42, 10, C_CARD);
-    tft.drawRoundRect(10, 123, 66, 42, 10, C_BORDER);
+    // BIG One UI Pill Vector Transport Controls (y = 123..165, r = 20!)
+    tft.fillRoundRect(10, 123, 66, 42, 20, C_CARD);
     tft.fillRect(34, 136, 3, 16, C_WHITE);
     tft.fillTriangle(51, 136, 51, 152, 38, 144, C_WHITE);
 
-    tft.fillRoundRect(80, 123, 80, 42, 10, spIsPlaying ? C_SPOTIFY : C_SPOTIFY_DIM);
-    tft.drawRoundRect(80, 123, 80, 42, 10, C_SPOTIFY);
+    tft.fillRoundRect(80, 123, 80, 42, 20, spIsPlaying ? C_SPOTIFY : C_SPOTIFY_DIM);
+    tft.drawRoundRect(80, 123, 80, 42, 20, C_SPOTIFY);
     if (spIsPlaying) {
-      tft.fillRoundRect(111, 135, 6, 18, 2, C_BG);
-      tft.fillRoundRect(123, 135, 6, 18, 2, C_BG);
+      tft.fillRoundRect(111, 135, 6, 18, 3, C_BG);
+      tft.fillRoundRect(123, 135, 6, 18, 3, C_BG);
     } else {
       tft.fillTriangle(113, 134, 113, 154, 131, 144, C_SPOTIFY);
     }
 
-    tft.fillRoundRect(164, 123, 66, 42, 10, C_CARD);
-    tft.drawRoundRect(164, 123, 66, 42, 10, C_BORDER);
+    tft.fillRoundRect(164, 123, 66, 42, 20, C_CARD);
     tft.fillTriangle(189, 136, 189, 152, 202, 144, C_WHITE);
     tft.fillRect(203, 136, 3, 16, C_WHITE);
 
-    // Volume bar: [ - ]  [====   ]  [ + ] (y = 169..191)
-    tft.fillRoundRect(10, 169, 48, 22, 6, C_CARD_DARK);
-    tft.drawRoundRect(10, 169, 48, 22, 6, C_BORDER);
+    // Volume pill bar: [ - ]  [====   ]  [ + ] (y = 169..191)
+    tft.fillRoundRect(10, 169, 48, 22, 11, C_CARD);
     drawCenteredText("-", 34, 185, &FreeSansBold12pt7b, C_WHITE);
 
     tft.fillRoundRect(64, 176, 112, 8, 4, C_CARD_DARK);
     int vw = map(spVolumePct, 0, 100, 4, 112);
     tft.fillRoundRect(64, 176, vw, 8, 4, C_CYAN);
 
-    tft.fillRoundRect(182, 169, 48, 22, 6, C_CARD_DARK);
-    tft.drawRoundRect(182, 169, 48, 22, 6, C_BORDER);
+    tft.fillRoundRect(182, 169, 48, 22, 11, C_CARD);
     drawCenteredText("+", 206, 185, &FreeSansBold12pt7b, C_WHITE);
 
-    // 2 BIG Bottom Buttons: [ LIBRARY ] [ DEVICES ] (y = 195..225)
-    tft.fillRoundRect(10, 195, 106, 30, 8, C_CARD);
-    tft.drawRoundRect(10, 195, 106, 30, 8, C_SPOTIFY);
+    // 2 BIG One UI Pill Buttons: [ LIBRARY ] [ DEVICES ] (y = 195..225, r = 15)
+    tft.fillRoundRect(10, 195, 106, 30, 15, C_CARD);
+    tft.drawRoundRect(10, 195, 106, 30, 15, C_SPOTIFY_DIM);
     drawCenteredText("LIBRARY", 63, 215, &FreeSansBold9pt7b, C_SPOTIFY);
 
-    tft.fillRoundRect(124, 195, 106, 30, 8, C_CARD);
-    tft.drawRoundRect(124, 195, 106, 30, 8, C_CYAN);
+    tft.fillRoundRect(124, 195, 106, 30, 15, C_CARD);
+    tft.drawRoundRect(124, 195, 106, 30, 15, C_CYAN_DIM);
     drawCenteredText("DEVICES", 177, 215, &FreeSansBold9pt7b, C_CYAN);
     drawTileDots(1, C_SPOTIFY);
   } else if (spView == SP_DEVICES) {

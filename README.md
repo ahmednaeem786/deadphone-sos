@@ -35,9 +35,9 @@ When your phone dies or has no service, turn on the box, tap **`OK`** or **`SOS`
   - Field-tested with **39s–2.5 min** end-to-end crowdsourced `SOS` email delivery.
 - **Instant + Periodic Open Public Wi-Fi SMTP Fallback:**
   - When **`SOS`** is triggered (and automatically every **3 minutes** while in `SOS`), checks any saved Wi-Fi networks in gitignored `keys/wifi_secrets.h` and up to 3 strongest open public Wi-Fis, verifying real SMTP delivery per network before resuming Dual BLE.
-- **Galaxy Watch–Style 6-Tile Carousel UI (`ST7789` @ 80 MHz SPI + `GFXcanvas16` Double-Buffer + `CST816`):**
-  - Zero-flicker off-screen 115 KB framebuffer (~12 ms/frame) with **human-finger-sized 70–216 px touch targets** across 6 dedicated Tiles (`Beacon` ↔ `Spotify` ↔ `ICE` ↔ `Radar` ↔ `2FA` ↔ `Settings`) with bottom page-indicator dots.
-  - **One-handed navigation:** Swipe Left/Right anywhere on screen **OR** short-press the physical **Left (`GPIO 0`) / Right (`GPIO 4`)** side buttons to flip Tiles! Holding Left/Right `0.6s` still triggers instant `OK` / `SOS` from any screen (even locked).
+- **One UI 8 Watch–Inspired 6-Tile Carousel UI (`ST7789` @ 80 MHz SPI + 8 MB PSRAM 60 FPS Slide Engine + `CST816`):**
+  - True pitch-black AMOLED theme with soft charcoal squircle cards (`18–26 px` radius), live **MYT (`UTC+8`) digital watch clock** in the top bar, subtle breathing radio pulse animation, and **60 FPS ease-out horizontal slide transitions** powered by PSRAM double-buffering across 6 human-finger-sized Tiles (`Beacon` ↔ `Spotify` ↔ `ICE` ↔ `Radar` ↔ `2FA` ↔ `Settings`).
+  - **One-handed navigation:** Swipe Left/Right anywhere on screen **OR** short-press the physical **Left (`GPIO 0`) / Right (`GPIO 4`)** side buttons to glide between Tiles! Holding Left/Right `0.6s` still triggers instant `OK` / `SOS` from any screen (even locked).
   - **4-Mode Control (`OK` / `TAG` / `IDLE` / `SOS`):**
     - **`OK`** (`100–200ms`, `+9 dBm`), **`SOS`** (`20–30ms`, `+20 dBm` max range), **`TAG`** (ultra-low-power **Lost Keychain Tracker** mode: `800–1000ms`, `+6 dBm`, `15s` Google ↔ Apple slot switch, drops CPU to `80 MHz` when screen sleeps for **2–3+ day battery**), and **`IDLE`** (stops BLE completely without powering off).
   - **Emergency Info (ICE) Card + `SOS` Captive Portal Wi-Fi Beacon:**

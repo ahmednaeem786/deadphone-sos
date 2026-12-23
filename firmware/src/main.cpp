@@ -104,25 +104,25 @@ static constexpr int PIN_SD_D2     = 13;
 static constexpr int PIN_SD_D3     = 14;
 
 // ---------------------------------------------------------------------------
-// Tactical Dark-Obsidian Color System (RGB565)
+// One UI 8 Watch Color System (True AMOLED Black + Soft Squircles, RGB565)
 // ---------------------------------------------------------------------------
-static constexpr uint16_t C_BG         = 0x0021;  // Pitch obsidian (#05070A)
-static constexpr uint16_t C_CARD       = 0x10A4;  // Elevated slate (#121720)
-static constexpr uint16_t C_CARD_DARK  = 0x0862;  // Deep recessed track
-static constexpr uint16_t C_BORDER     = 0x2988;  // Subtle crisp card border
-static constexpr uint16_t C_HEADER     = 0x0883;  // Top status strip
+static constexpr uint16_t C_BG         = 0x0000;  // True AMOLED Pitch Black (#000000)
+static constexpr uint16_t C_CARD       = 0x18E4;  // One UI Soft Charcoal (#1A1D24)
+static constexpr uint16_t C_CARD_DARK  = 0x10A2;  // Deep Pill Track (#111419)
+static constexpr uint16_t C_BORDER     = 0x2967;  // Subtle One UI Divider (#292E39)
+static constexpr uint16_t C_HEADER     = 0x0000;  // Seamless Watch Top Bar
 static constexpr uint16_t C_WHITE      = 0xFFFF;
-static constexpr uint16_t C_TEXT_DIM   = 0x9CD3;  // Muted cool gray
-static constexpr uint16_t C_OK         = 0x16CF;  // Emerald (#10D97C)
-static constexpr uint16_t C_OK_DIM     = 0x09A4;  // Deep emerald tint
-static constexpr uint16_t C_SOS        = 0xF949;  // Crimson (#FF2A4B)
-static constexpr uint16_t C_SOS_DIM    = 0x4863;  // Deep crimson tint
-static constexpr uint16_t C_IDLE       = 0xF4E1;  // Amber (#F59E0B)
-static constexpr uint16_t C_IDLE_DIM   = 0x39A0;  // Deep amber tint
-static constexpr uint16_t C_GOOGLE     = 0x4D1F;  // Google Blue (#4DA3FF)
-static constexpr uint16_t C_APPLE      = 0xE73D;  // Apple Ice Silver (#E2E8F0)
-static constexpr uint16_t C_CYAN       = 0x269D;  // Cyber Cyan (#22D3EE)
-static constexpr uint16_t C_CYAN_DIM   = 0x09E7;  // Deep cyan tint
+static constexpr uint16_t C_TEXT_DIM   = 0x9CF3;  // One UI Secondary Gray
+static constexpr uint16_t C_OK         = 0x262B;  // One UI Mint Emerald (#22C55E)
+static constexpr uint16_t C_OK_DIM     = 0x09C4;  // Soft Mint Tint
+static constexpr uint16_t C_SOS        = 0xFA27;  // One UI Signal Coral (#FF453A)
+static constexpr uint16_t C_SOS_DIM    = 0x40A2;  // Soft Coral Tint
+static constexpr uint16_t C_IDLE       = 0xFDE4;  // One UI Warm Amber (#FBBF24)
+static constexpr uint16_t C_IDLE_DIM   = 0x39A0;  // Soft Amber Tint
+static constexpr uint16_t C_GOOGLE     = 0x4C7F;  // One UI Cobalt Blue (#4A8EFF)
+static constexpr uint16_t C_APPLE      = 0xE73D;  // Platinum Silver (#E2E8F0)
+static constexpr uint16_t C_CYAN       = 0x3DFD;  // One UI Sky Aqua (#38BDF8)
+static constexpr uint16_t C_CYAN_DIM   = 0x0A27;  // Soft Aqua Tint
 
 enum BeaconMode : uint8_t { MODE_OK = 0, MODE_SOS = 1, MODE_IDLE = 2, MODE_TAG = 3 };
 enum NetworkSlot : uint8_t { SLOT_GOOGLE = 0, SLOT_APPLE = 1 };
@@ -200,11 +200,15 @@ static RadarStats lastRadar;
 
 static SPIClass spiLcd(FSPI);
 static Adafruit_ST7789 lcd(&spiLcd, PIN_LCD_CS, PIN_LCD_DC, PIN_LCD_RST);
-static GFXcanvas16 *fb = nullptr;
+static GFXcanvas16 *fb         = nullptr;
+static uint16_t    *prevFrame  = nullptr;  // PSRAM snapshot for 60FPS tile slide animation
+static uint16_t    *compFrame  = nullptr;  // PSRAM composite buffer for smooth transitions
+static bool         suppressFlush = false;
+static uint8_t      pulsePhase = 0;
 #define tft (*fb)
 
 static void flushDisplay() {
-  if (!fb) return;
+  if (!fb || suppressFlush) return;
   lcd.drawRGBBitmap(0, 0, fb->getBuffer(), 240, 240);
 }
 
@@ -352,15 +356,24 @@ static void drawBatteryIcon(int x, int y, int pct, bool charging) {
 
 static void drawStatusHeader(bool flush = false) {
   tft.fillRect(0, 0, 240, 30, C_HEADER);
-  tft.drawFastHLine(0, 30, 240, C_BORDER);
 
-  // Left: live mode status dot + brand title
+  // Left: live mode status dot + One UI Watch MYT (UTC+8) Digital Clock
   tft.fillCircle(14, 15, 4, modePrimaryColor(currentMode));
   tft.setFont(&FreeSansBold9pt7b);
   tft.setTextSize(1);
   tft.setTextColor(C_WHITE);
-  tft.setCursor(24, 20);
-  tft.print("DEADPHONE");
+  tft.setCursor(25, 20);
+  time_t nowUtc = time(nullptr);
+  if (nowUtc >= 1700000000) {
+    time_t myt = nowUtc + 8 * 3600;
+    struct tm tmLocal;
+    gmtime_r(&myt, &tmLocal);
+    char clk[10];
+    snprintf(clk, sizeof(clk), "%02d:%02d", tmLocal.tm_hour, tmLocal.tm_min);
+    tft.print(clk);
+  } else {
+    tft.print("WATCH");
+  }
   tft.setFont(nullptr);
 
   // Right: optional lightning bolt + % label + battery capsule
@@ -389,14 +402,15 @@ static void drawStatusHeader(bool flush = false) {
 
 static void drawRadioIcon(int cx, int cy, BeaconMode mode, uint16_t col) {
   if (mode == MODE_IDLE) {
-    // Pause icon (two vertical rounded bars)
-    tft.fillRoundRect(cx - 10, cy - 12, 7, 24, 2, col);
-    tft.fillRoundRect(cx + 3,  cy - 12, 7, 24, 2, col);
+    tft.fillRoundRect(cx - 9, cy - 11, 6, 22, 3, col);
+    tft.fillRoundRect(cx + 3, cy - 11, 6, 22, 3, col);
     return;
   }
-  // Concentric broadcast rings + core dot
-  tft.drawCircle(cx, cy, 18, modeDimColor(mode));
-  tft.drawCircle(cx, cy, 12, col);
+  // Subtle One UI breathing pulse rings
+  int rOuter = 16 + (pulsePhase % 3);
+  int rMid   = 11 + ((pulsePhase + 1) % 2);
+  tft.drawCircle(cx, cy, rOuter, modeDimColor(mode));
+  tft.drawCircle(cx, cy, rMid, col);
   tft.fillCircle(cx, cy, 5, col);
 }
 
@@ -541,15 +555,15 @@ static void drawUi(const char *toast = nullptr) {
 
   uint16_t col = modePrimaryColor(currentMode);
 
-  // Compact Hero Status Card (y = 35..97, 62px tall)
-  tft.fillRoundRect(10, 35, 220, 62, 12, C_CARD);
-  tft.drawRoundRect(10, 35, 220, 62, 12, col);
-  drawRadioIcon(38, 66, currentMode, col);
+  // Compact One UI 8 Watch Hero Squircle Pill (y = 33..97, r = 18)
+  tft.fillRoundRect(10, 33, 220, 64, 18, C_CARD);
+  tft.drawRoundRect(10, 33, 220, 64, 18, modeDimColor(currentMode));
+  drawRadioIcon(38, 65, currentMode, col);
 
   tft.setFont(&FreeSansBold12pt7b);
   tft.setTextSize(1);
   tft.setTextColor(C_WHITE);
-  tft.setCursor(66, 62);
+  tft.setCursor(66, 60);
   if (currentMode == MODE_SOS) tft.print("SOS ACTIVE");
   else if (currentMode == MODE_OK) tft.print("OK ACTIVE");
   else if (currentMode == MODE_TAG) tft.print("TAG MODE");
@@ -558,24 +572,24 @@ static void drawUi(const char *toast = nullptr) {
 
   drawNetworkBadge(toast, false);
 
-  // BIG 2x2 Mode Grid (106x56px each — 2x wider for human fingers!)
-  struct ModeBtn { int x; int y; const char *lbl; const char *sub; BeaconMode m; uint16_t activeCol; };
+  // One UI 8 Watch 2x2 Soft Squircle Mode Tiles (106x56px, r = 18!)
+  struct ModeBtn { int x; int y; const char *lbl; const char *sub; BeaconMode m; uint16_t activeCol; uint16_t dimCol; };
   ModeBtn btns[4] = {
-    {  10, 104, "OK",   "+9dBm",   MODE_OK,   C_OK   },
-    { 124, 104, "TAG",  "2-3 DAY", MODE_TAG,  C_CYAN },
-    {  10, 166, "IDLE", "BLE OFF", MODE_IDLE, C_IDLE },
-    { 124, 166, "SOS",  "+20dBm",  MODE_SOS,  C_SOS  },
+    {  10, 103, "OK",   "+9dBm",   MODE_OK,   C_OK,   C_OK_DIM   },
+    { 124, 103, "TAG",  "2-3 DAY", MODE_TAG,  C_CYAN, C_CYAN_DIM },
+    {  10, 165, "IDLE", "BLE OFF", MODE_IDLE, C_IDLE, C_IDLE_DIM },
+    { 124, 165, "SOS",  "+20dBm",  MODE_SOS,  C_SOS,  C_SOS_DIM  },
   };
 
   for (int i = 0; i < 4; i++) {
     bool active = (currentMode == btns[i].m);
     uint16_t bg  = active ? btns[i].activeCol : C_CARD;
-    uint16_t brd = active ? C_WHITE : btns[i].activeCol;
+    uint16_t brd = active ? C_WHITE : btns[i].dimCol;
     uint16_t txt = active ? C_BG : btns[i].activeCol;
     uint16_t sub = active ? C_BG : C_TEXT_DIM;
 
-    tft.fillRoundRect(btns[i].x, btns[i].y, 106, 56, 12, bg);
-    tft.drawRoundRect(btns[i].x, btns[i].y, 106, 56, 12, brd);
+    tft.fillRoundRect(btns[i].x, btns[i].y, 106, 56, 18, bg);
+    tft.drawRoundRect(btns[i].x, btns[i].y, 106, 56, 18, brd);
     drawCenteredText(btns[i].lbl, btns[i].x + 53, btns[i].y + 28, &FreeSansBold12pt7b, txt);
     drawCenteredText(btns[i].sub, btns[i].x + 53, btns[i].y + 47, &FreeSans9pt7b, sub);
   }
@@ -776,18 +790,18 @@ static void drawIcePage() {
     tft.print(ICE_ADDR_LINE3);
   }
 
-  // 2 BIG Bottom Buttons (106x36px each): [ MEDICAL/CALL ] [ HELP AP ] (y = 188..224)
-  tft.fillRoundRect(10, 188, 106, 36, 10, C_CARD);
-  tft.drawRoundRect(10, 188, 106, 36, 10, C_CYAN);
+  // 2 BIG One UI Pill Buttons (106x38px, r = 18): [ MEDICAL/CALL ] [ HELP AP ]
+  tft.fillRoundRect(10, 186, 106, 38, 18, C_CARD);
+  tft.drawRoundRect(10, 186, 106, 38, 18, C_CYAN_DIM);
   drawCenteredText(iceTab == 0 ? "MEDICAL" : "CONTACTS", 63, 211, &FreeSansBold9pt7b, C_CYAN);
 
   if (iceReturnPage == PAGE_LOCK) {
-    tft.fillRoundRect(124, 188, 106, 36, 10, C_CARD);
-    tft.drawRoundRect(124, 188, 106, 36, 10, C_WHITE);
+    tft.fillRoundRect(124, 186, 106, 38, 18, C_CARD);
+    tft.drawRoundRect(124, 186, 106, 38, 18, C_BORDER);
     drawCenteredText("BACK", 177, 211, &FreeSansBold9pt7b, C_WHITE);
   } else {
-    tft.fillRoundRect(124, 188, 106, 36, 10, helpApActive ? C_SOS : C_CARD);
-    tft.drawRoundRect(124, 188, 106, 36, 10, helpApActive ? C_WHITE : C_IDLE);
+    tft.fillRoundRect(124, 186, 106, 38, 18, helpApActive ? C_SOS : C_CARD);
+    tft.drawRoundRect(124, 186, 106, 38, 18, helpApActive ? C_WHITE : C_IDLE_DIM);
     drawCenteredText(helpApActive ? "AP: ON" : "HELP AP", 177, 211, &FreeSansBold9pt7b, helpApActive ? C_WHITE : C_IDLE);
     drawTileDots(2, C_SOS);
   }
@@ -849,10 +863,9 @@ static void drawRadarPage(bool scanning) {
   drawCard(12, 132, "AND / IOS",  vNet,  C_GOOGLE);
   drawCard(124,132, "OPEN WIFI",  vWifi, lastRadar.wifiOpen > 0 ? C_OK : C_TEXT_DIM);
 
-  // Full-width BIG [ RESCAN RF ] button (216x38px, y = 186..224)
-  tft.fillRoundRect(12, 186, 216, 38, 10, C_CARD);
-  tft.drawRoundRect(12, 186, 216, 38, 10, C_CYAN);
-  drawCenteredText("RESCAN RF", 120, 211, &FreeSansBold9pt7b, C_CYAN);
+  // Full-width BIG One UI Pill [ RESCAN RF ] button (216x40px, r = 20)
+  tft.fillRoundRect(12, 184, 216, 40, 20, C_GOOGLE);
+  drawCenteredText("RESCAN RF", 120, 210, &FreeSansBold9pt7b, C_WHITE);
   drawTileDots(3, C_CYAN);
   flushDisplay();
 }
@@ -886,22 +899,22 @@ static void drawSettingsPage() {
   tft.drawRoundRect(126, 82, 92, 28, 8, C_BORDER);
   drawCenteredText("+", 172, 102, &FreeSansBold12pt7b, C_WHITE);
 
-  // Auto-Off full-width chunky toggle (y = 126..170, 44px tall!)
+  // Auto-Off full-width One UI pill toggle (y = 126..170, r = 20)
   char tLbl[28];
   snprintf(tLbl, sizeof(tLbl), "Auto-Off: %lus", screenTimeoutMs / 1000);
-  tft.fillRoundRect(12, 126, 216, 44, 10, C_CARD);
-  tft.drawRoundRect(12, 126, 216, 44, 10, C_CYAN);
+  tft.fillRoundRect(12, 126, 216, 44, 20, C_CARD);
+  tft.drawRoundRect(12, 126, 216, 44, 20, C_CYAN_DIM);
   drawCenteredText(tLbl, 120, 154, &FreeSansBold9pt7b, C_CYAN);
 
-  // Slide-Lock full-width chunky toggle (y = 178..222, 44px tall!)
+  // Slide-Lock full-width One UI pill toggle (y = 178..222, r = 20)
   char lLbl[28];
   snprintf(lLbl, sizeof(lLbl), "Slide Lock: %s", slideLockEnabled ? "ON" : "OFF");
   uint16_t lCol = slideLockEnabled ? C_OK : C_TEXT_DIM;
-  tft.fillRoundRect(12, 178, 216, 44, 10, C_CARD);
-  tft.drawRoundRect(12, 178, 216, 44, 10, lCol);
+  tft.fillRoundRect(12, 178, 216, 44, 20, C_CARD);
+  tft.drawRoundRect(12, 178, 216, 44, 20, slideLockEnabled ? C_OK_DIM : C_BORDER);
   drawCenteredText(lLbl, 120, 206, &FreeSansBold9pt7b, lCol);
 
-  drawTileDots(5, C_WHITE);
+  drawTileDots(5, C_GOOGLE);
   flushDisplay();
 }
 
@@ -1023,7 +1036,7 @@ static void drawTotpPage() {
     drawCenteredText("OFFLINE 2FA VAULT", 120, 126, &FreeSansBold9pt7b, C_WHITE);
     drawCenteredText("PIN-Protected TOTP", 120, 144, &FreeSans9pt7b, C_TEXT_DIM);
 
-    tft.fillRoundRect(20, 158, 200, 56, 12, C_OK);
+    tft.fillRoundRect(20, 158, 200, 56, 26, C_OK);
     drawCenteredText("UNLOCK 2FA", 120, 192, &FreeSansBold9pt7b, C_BG);
     drawTileDots(4, C_OK);
     flushDisplay();
@@ -1080,13 +1093,13 @@ static void drawTotpPage() {
     drawCenteredText("Connect AP to auto-sync", 120, 170, &FreeSans9pt7b, C_TEXT_DIM);
   }
 
-  // 2 BIG Bottom Buttons: [ PREV ] [ NEXT ] (106x40px each, y = 184..224)
-  tft.fillRoundRect(10, 184, 106, 40, 10, C_CARD);
-  tft.drawRoundRect(10, 184, 106, 40, 10, C_CYAN);
+  // 2 BIG One UI Pill Buttons: [ PREV ] [ NEXT ] (106x40px, r = 20)
+  tft.fillRoundRect(10, 184, 106, 40, 20, C_CARD);
+  tft.drawRoundRect(10, 184, 106, 40, 20, C_CYAN_DIM);
   drawCenteredText("PREV", 63, 210, &FreeSansBold9pt7b, C_CYAN);
 
-  tft.fillRoundRect(124, 184, 106, 40, 10, C_CARD);
-  tft.drawRoundRect(124, 184, 106, 40, 10, C_CYAN);
+  tft.fillRoundRect(124, 184, 106, 40, 20, C_CARD);
+  tft.drawRoundRect(124, 184, 106, 40, 20, C_CYAN_DIM);
   drawCenteredText("NEXT", 177, 210, &FreeSansBold9pt7b, C_CYAN);
   drawTileDots(4, C_OK);
   flushDisplay();
@@ -1423,14 +1436,59 @@ static void drawCurrentTile() {
   else if (currentPage == PAGE_PIN)      drawPinPage();
 }
 
+static void animateTileSlide(int dir) {
+  // Smooth 6-frame ease-out horizontal slide (keeps top 30px status bar anchored!)
+  if (!fb || !prevFrame || !compFrame) {
+    flushDisplay();
+    return;
+  }
+  uint16_t *nextBuf = fb->getBuffer();
+  // Copy steady top status header (rows 0..29) from new frame
+  memcpy(compFrame, nextBuf, 240 * 30 * sizeof(uint16_t));
+
+  static const int offsets[6] = { 54, 112, 162, 200, 224, 240 };
+  for (int f = 0; f < 6; f++) {
+    int shift = offsets[f];
+    if (shift >= 240) {
+      flushDisplay();
+      return;
+    }
+    int rem = 240 - shift;
+    for (int y = 30; y < 240; y++) {
+      uint16_t *dst = compFrame + y * 240;
+      const uint16_t *oldRow = prevFrame + y * 240;
+      const uint16_t *newRow = nextBuf + y * 240;
+      if (dir > 0) {
+        // Next tile slides in from right -> left
+        memcpy(dst, oldRow + shift, rem * sizeof(uint16_t));
+        memcpy(dst + rem, newRow, shift * sizeof(uint16_t));
+      } else {
+        // Prev tile slides in from left -> right
+        memcpy(dst, newRow + rem, shift * sizeof(uint16_t));
+        memcpy(dst + shift, oldRow, rem * sizeof(uint16_t));
+      }
+    }
+    lcd.drawRGBBitmap(0, 0, compFrame, 240, 240);
+  }
+}
+
 static void switchTile(int delta) {
   if (currentPage == PAGE_SPOTIFY) closeSpotifyRemote();
   if (currentPage == PAGE_TOTP) totpUnlocked = false;
   iceReturnPage = PAGE_BEACON;
+
+  // Snapshot outgoing tile in PSRAM before rendering incoming tile
+  if (fb && prevFrame) {
+    memcpy(prevFrame, fb->getBuffer(), 240 * 240 * sizeof(uint16_t));
+  }
   tileIndex = (tileIndex + delta + TILE_COUNT) % TILE_COUNT;
   currentPage = TILE_PAGES[tileIndex];
   lastUiTouch = millis();
+
+  suppressFlush = true;
   drawCurrentTile();
+  suppressFlush = false;
+  animateTileSlide(delta);
 }
 
 // ---------------------------------------------------------------------------
@@ -1610,13 +1668,18 @@ void setup() {
   Serial.printf("[TOUCH] CST816 (0x15) init err=%u (%s)\n",
                 tpErr, tpErr == 0 ? "DETECTED!" : "NOT FOUND");
 
-  // Init ST7789 240x240 IPS LCD @ 80MHz SPI + 115KB off-screen double-buffer (zero flicker!)
+  // Init ST7789 240x240 IPS LCD @ 80MHz SPI + PSRAM double-buffers for 60FPS One UI animations
   spiLcd.begin(PIN_LCD_SCLK, -1, PIN_LCD_MOSI, PIN_LCD_CS);
   lcd.init(240, 240);
   lcd.setRotation(0);
   lcd.setSPISpeed(80000000);
   fb = new GFXcanvas16(240, 240);
   if (fb) fb->fillScreen(C_BG);
+  prevFrame = static_cast<uint16_t *>(ps_malloc(240 * 240 * sizeof(uint16_t)));
+  compFrame = static_cast<uint16_t *>(ps_malloc(240 * 240 * sizeof(uint16_t)));
+  Serial.printf("[UI] PSRAM slide buffers: %s (Free PSRAM: %lu KB)\n",
+                (prevFrame && compFrame) ? "ACTIVE (60FPS)" : "FALLBACK",
+                static_cast<unsigned long>(ESP.getFreePsram() / 1024));
 
   LittleFS.begin(true);
   initSdLogger();
@@ -1758,6 +1821,18 @@ void loop() {
     spLastPollMs = millis();
     spFetchNowPlaying();
     drawSpotifyPage();
+  }
+
+  // 2d. Subtle One UI breathing pulse animation on Beacon Home & Lock Screen (every 550ms)
+  static unsigned long lastPulseMs = 0;
+  if (screenOn && !sliderDragging && (currentPage == PAGE_BEACON) && currentMode != MODE_IDLE &&
+      (millis() - lastPulseMs >= 550)) {
+    lastPulseMs = millis();
+    pulsePhase = (pulsePhase + 1) % 4;
+    // Redraw just the radio icon inside the Hero Card and flush cleanly
+    tft.fillCircle(38, 65, 20, C_CARD);
+    drawRadioIcon(38, 65, currentMode, modePrimaryColor(currentMode));
+    flushDisplay();
   }
 
   // 3. Auto-dim screen (locks automatically when sleeping if slideLockEnabled)
