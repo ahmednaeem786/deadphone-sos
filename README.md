@@ -50,8 +50,8 @@ When your phone dies or has no service, turn on the box, tap **`OK`** or **`SOS`
   - **Interactive Slide-to-Unlock Lock Screen:** Drag the glowing thumb knob across the bottom track to unlock after waking with `PWR` (toggleable in `SETUP` & persisted in NVS alongside PWM brightness and Auto-Off timer); physical `OK` / `SOS` side buttons still work with a `600ms` hold even while locked.
 - **Live Signal Radar Screen (2×2 Metric Cards):**
   - 1-tap **`RADAR`** dashboard showing **BLE Total**, **Best RSSI**, **Android / iOS counts**, **Open / Total Wi-Fi APs**, and a **Relay Coverage badge (`STRONG` / `FAIR` / `LOW`)**; automatically pauses & resumes BLE around scans.
-- **Persistent LittleFS Event Log (`/events.log`):**
-  - Records every boot, mode change, radar snapshot, and 10-minute battery heartbeat across reboots/unplugs.
+- **Full-Time Crash-Safe MicroSD + LittleFS Logging (`/deadphone_log.csv` + `/events.log`):**
+  - Mounts the onboard 4-bit **SD_MMC MicroSD slot** (`CLK=16, CMD=15, D0=17, D1=18, D2=13, D3=14`) on boot and appends every boot, wake, mode change, radar scan, Wi-Fi SOS, and 10-minute battery heartbeat to `/deadphone_log.csv` (`boot_id, utc_iso, uptime_s, bat_pct, bat_mv, charging, mode, event`) with immediate `flush()` + `close()` so it survives sudden 0% battery cutoffs and continues seamlessly across reboots. Automatically falls back to internal LittleFS if no card is inserted.
 - **24/7 Dual-Network Cloud Hosting (Microsoft Azure for Students — True Always-On VM):**
   - Runs `google_watcher.py` as a `systemd` service (`deadphone-watcher.service`) on an Ubuntu 24.04 `Standard_B2ats_v2` VM (free tier eligible, zero credit card, never sleeps), polling **Google Find Hub every 60s** and **Apple Find My every 5 minutes** (single gentle batched request via local `christld/macless-haystack` CoreADI container on `127.0.0.1:6176` — no Mac required and Apple-account-safe).
   - **Private Live Keychain Map (`MAP_PORT=8080` + `MAP_TOKEN`):** Persists the last 40 decrypted Google + Apple GPS pings in `keys/location_history.json` and serves a token-protected dark-mode mobile Leaflet map (`/?token=...`) with accuracy circles, recent trail, auto-refresh, and 1-tap *Open in Google Maps* (installable to your phone Home Screen as a PWA).
@@ -69,6 +69,7 @@ When your phone dies or has no service, turn on the box, tap **`OK`** or **`SOS`
 | **Side Buttons** | `GPIO 0` (`OK`), `GPIO 4` (`SOS`), `GPIO 5` (`PWR`) | Active `LOW`; `OK`/`SOS` require `600ms` hold; `PWR` hold `3s` powers off |
 | **ST7789 LCD (SPI)** | `SCLK=38`, `MOSI=39`, `RST=40`, `DC=45`, `CS=21`, `BL=46` | 240×240 IPS, backlight auto-dims to save battery |
 | **CST816 Touch (I2C)** | `SDA=42`, `SCL=41`, `RST=47`, `INT=48` (`0x15`) | 180° rotated (`239 - x`, `239 - y`) |
+| **MicroSD (`SD_MMC` 4-bit)** | `CLK=16`, `CMD=15`, `D0=17`, `D1=18`, `D2=13`, `D3=14` | Full-time crash-safe `/deadphone_log.csv` append logging |
 | **Other I2C Peripherals** | `0x18` (`ES8311`), `0x40` (`ES7210`), `0x6B` (`QMI8658`) | Speaker, dual mic, and 6-axis IMU on shared `SDA=42 / SCL=41` bus |
 
 ---
@@ -78,8 +79,9 @@ When your phone dies or has no service, turn on the box, tap **`OK`** or **`SOS`
 - **Touchscreen:** Tap **`OK`**, **`SOS`**, or **`SIGNAL RADAR`** (`SCAN` / `BACK`).
 - **Physical Buttons:** Hold **`OK` (left)** or **`SOS` (right)** for `0.6s`; short-press **`PWR`** to toggle screen; hold **`PWR` 3s** to power off completely.
 - **USB Serial Commands:**
-  - `L` — Dump persistent LittleFS event log (`/events.log`)
-  - `C` — Clear event log
+  - `L` — Dump persistent internal LittleFS event log (`/events.log`)
+  - `S` — Print MicroSD card status & tail of `/deadphone_log.csv`
+  - `C` — Clear internal event log
   - `B` — Print live raw `BAT_ADC` millivolts & calibrated percentage
   - `R` — Run Live Signal Radar scan
   - `T` — Scan I2C bus (`SDA=42, SCL=41`)

@@ -3,6 +3,7 @@
 #include <DNSServer.h>
 #include <LittleFS.h>
 #include <Preferences.h>
+#include <SD_MMC.h>
 #include <SPI.h>
 #include <WebServer.h>
 #include <Wire.h>
@@ -94,6 +95,14 @@ static constexpr int PIN_TP_RST    = 47;
 static constexpr int PIN_TP_INT    = 48;
 static constexpr uint8_t CST816_ADDR = 0x15;
 
+// Official Waveshare ESP32-S3-Touch-LCD-1.54 MicroSD (4-bit SD_MMC) pins
+static constexpr int PIN_SD_CLK    = 16;
+static constexpr int PIN_SD_CMD    = 15;
+static constexpr int PIN_SD_D0     = 17;
+static constexpr int PIN_SD_D1     = 18;
+static constexpr int PIN_SD_D2     = 13;
+static constexpr int PIN_SD_D3     = 14;
+
 // ---------------------------------------------------------------------------
 // Tactical Dark-Obsidian Color System (RGB565)
 // ---------------------------------------------------------------------------
@@ -169,6 +178,8 @@ static Preferences prefs;
 static uint8_t lcdBrightnessPct   = 35;     // Default 35%
 static unsigned long screenTimeoutMs = 8000; // 5s / 8s / 15s
 static bool slideLockEnabled      = true;   // Slide-to-Unlock on wake
+static uint32_t bootId            = 0;      // Persistent monotonic boot counter (NVS)
+static bool sdMounted             = false;  // Full-time MicroSD logger status
 
 struct RadarStats {
   int bleTotal   = 0;
@@ -1247,19 +1258,88 @@ static bool sendInstantWifiSos() {
 #endif
 
 // ---------------------------------------------------------------------------
-// Persistent LittleFS Event Logger
+// Persistent Dual Event Logger (Internal LittleFS + Crash-Safe MicroSD CSV)
 // ---------------------------------------------------------------------------
+static const char *modeNameStr(BeaconMode m) {
+  if (m == MODE_SOS)  return "SOS";
+  if (m == MODE_OK)   return "OK";
+  if (m == MODE_TAG)  return "TAG";
+  return "IDLE";
+}
+
+static void initSdLogger() {
+  SD_MMC.setPins(PIN_SD_CLK, PIN_SD_CMD, PIN_SD_D0, PIN_SD_D1, PIN_SD_D2, PIN_SD_D3);
+  bool ok = SD_MMC.begin("/sdcard", false, false, SDMMC_FREQ_DEFAULT);
+  if (!ok) {
+    // Fallback to 1-bit SD_MMC if card prefers 1-bit bus
+    ok = SD_MMC.begin("/sdcard", true, false, SDMMC_FREQ_DEFAULT);
+  }
+  if (!ok || SD_MMC.cardType() == CARD_NONE) {
+    sdMounted = false;
+    Serial.println("[SD] No MicroSD card mounted (continuing with internal LittleFS only)");
+    return;
+  }
+  sdMounted = true;
+  uint64_t cardMb = SD_MMC.cardSize() / (1024ULL * 1024ULL);
+  Serial.printf("[SD] MicroSD mounted! Size=%llu MB (full-time CSV logging active)\n",
+                static_cast<unsigned long long>(cardMb));
+
+  if (!SD_MMC.exists("/deadphone_log.csv")) {
+    File hdr = SD_MMC.open("/deadphone_log.csv", FILE_WRITE);
+    if (hdr) {
+      hdr.println("boot_id,utc_iso,uptime_s,bat_pct,bat_mv,charging,mode,event");
+      hdr.flush();
+      hdr.close();
+    }
+  }
+}
+
 static void logEvent(const char *msg) {
   Serial.println(msg);
+  int pct = readBatteryPercent();
+  uint32_t batMv = readBatteryMv();
+  bool chg = isCharging();
+  unsigned long upSec = millis() / 1000;
+
   File f = LittleFS.open("/events.log", FILE_APPEND);
   if (f) {
-    f.printf("[%lus][BAT=%d%%] %s\n", millis() / 1000, readBatteryPercent(), msg);
+    f.printf("[#%lu][%lus][BAT=%d%%] %s\n",
+             static_cast<unsigned long>(bootId), upSec, pct, msg);
     f.close();
+  }
+
+  if (sdMounted) {
+    time_t nowUtc = time(nullptr);
+    char utcBuf[24];
+    if (nowUtc >= 1700000000) {
+      struct tm tmUtc;
+      gmtime_r(&nowUtc, &tmUtc);
+      snprintf(utcBuf, sizeof(utcBuf), "%04d-%02d-%02dT%02d:%02d:%02dZ",
+               tmUtc.tm_year + 1900, tmUtc.tm_mon + 1, tmUtc.tm_mday,
+               tmUtc.tm_hour, tmUtc.tm_min, tmUtc.tm_sec);
+    } else {
+      snprintf(utcBuf, sizeof(utcBuf), "UNSYNCED");
+    }
+
+    String cleanMsg(msg);
+    cleanMsg.replace(",", ";");
+    cleanMsg.replace("\r", " ");
+    cleanMsg.replace("\n", " ");
+
+    File sf = SD_MMC.open("/deadphone_log.csv", FILE_APPEND);
+    if (sf) {
+      sf.printf("%lu,%s,%lu,%d,%lu,%d,%s,%s\n",
+                static_cast<unsigned long>(bootId), utcBuf, upSec, pct,
+                static_cast<unsigned long>(batMv), chg ? 1 : 0,
+                modeNameStr(currentMode), cleanMsg.c_str());
+      sf.flush();
+      sf.close();
+    }
   }
 }
 
 static void dumpEventLog() {
-  Serial.println("=== EVENT LOG START ===");
+  Serial.println("=== INTERNAL LITTLEFS LOG START ===");
   File f = LittleFS.open("/events.log", FILE_READ);
   if (!f) {
     Serial.println("(empty)");
@@ -1267,7 +1347,32 @@ static void dumpEventLog() {
     while (f.available()) Serial.write(f.read());
     f.close();
   }
-  Serial.println("=== EVENT LOG END ===");
+  Serial.println("=== INTERNAL LITTLEFS LOG END ===");
+}
+
+static void dumpSdLog() {
+  if (!sdMounted) {
+    Serial.println("[SD] Not mounted (insert a FAT32 MicroSD card and reboot).");
+    return;
+  }
+  File sf = SD_MMC.open("/deadphone_log.csv", FILE_READ);
+  if (!sf) {
+    Serial.println("[SD] /deadphone_log.csv not found.");
+    return;
+  }
+  size_t sz = sf.size();
+  uint64_t cardMb = SD_MMC.cardSize() / (1024ULL * 1024ULL);
+  Serial.printf("=== SD LOG (/deadphone_log.csv | %lu bytes | Card %llu MB) ===\n",
+                static_cast<unsigned long>(sz), static_cast<unsigned long long>(cardMb));
+  // Show last 4096 bytes if file is large
+  if (sz > 4096) {
+    sf.seek(sz - 4096);
+    sf.readStringUntil('\n');
+    Serial.println("...(showing tail)...");
+  }
+  while (sf.available()) Serial.write(sf.read());
+  sf.close();
+  Serial.println("=== SD LOG END ===");
 }
 
 // ---------------------------------------------------------------------------
@@ -1414,6 +1519,8 @@ void setup() {
   lcdBrightnessPct = prefs.getUChar("bright", 35);
   screenTimeoutMs  = prefs.getULong("timeout", 8000);
   slideLockEnabled = prefs.getBool("slidelock", true);
+  bootId           = prefs.getULong("boot_id", 0) + 1;
+  prefs.putULong("boot_id", bootId);
 
   pinMode(PIN_LCD_BL, OUTPUT);
   applyBacklight(true);
@@ -1449,12 +1556,12 @@ void setup() {
   tft.init(240, 240);
   tft.setRotation(0);
 
-  if (LittleFS.begin(true)) {
-    if (esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_EXT0) {
-      logEvent("[WAKE] Resumed from 5% Clock-Reserve Deep Sleep (RTC preserved)");
-    } else {
-      logEvent("[BOOT] deadphone-sos v2 started (Dual Google+Apple BLE)");
-    }
+  LittleFS.begin(true);
+  initSdLogger();
+  if (esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_EXT0) {
+    logEvent("[WAKE] Resumed from 5% Clock-Reserve Deep Sleep (RTC preserved)");
+  } else {
+    logEvent("[BOOT] deadphone-sos v2 started (Dual Google+Apple BLE)");
   }
 
   BLE.begin("");
@@ -1474,6 +1581,8 @@ void loop() {
     char cmd = static_cast<char>(Serial.read());
     if (cmd == 'L' || cmd == 'l') {
       dumpEventLog();
+    } else if (cmd == 'S' || cmd == 's') {
+      dumpSdLog();
     } else if (cmd == 'C' || cmd == 'c') {
       LittleFS.remove("/events.log");
       Serial.println("[LOG] Cleared.");
