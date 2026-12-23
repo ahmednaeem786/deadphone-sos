@@ -64,11 +64,15 @@ static int        spDeviceCount   = 0;
 static SpPlaylist spPlaylists[16];
 static int        spPlaylistCount = 0;
 static int        spLibOffset     = 0;   // 0 = Liked Songs + first 2 playlists
-static SpTrack    spTracks[16];
-static int        spTrackCount    = 0;
-static int        spTrackOffset   = 0;
-static String     spCurListName   = "";
-static String     spCurListUri    = "";  // empty for Liked Songs
+static SpTrack    spTracks[15];
+static int        spTrackCount     = 0;
+static int        spTrackOffset    = 0;   // local index within current 15-track page
+static int        spTrackApiOffset = 0;   // Spotify API offset for unlimited paging!
+static int        spTrackTotal     = 0;   // total songs in Liked Songs / playlist
+static bool       spCurIsLiked     = false;
+static String     spCurListId      = "";
+static String     spCurListName    = "";
+static String     spCurListUri     = "";  // empty for Liked Songs
 
 static String spTrunc(const String &s, size_t maxLen) {
   if (s.length() <= maxLen) return s;
@@ -349,32 +353,43 @@ static void spFetchPlaylists() {
   }
 }
 
-static void spFetchTracks(bool likedSongs, const String &playlistId, const String &title, const String &uri) {
+static void spFetchTracks(bool likedSongs, const String &playlistId, const String &title,
+                          const String &uri, int apiOffset = 0) {
   drawSpotifyLoading(likedSongs ? "Loading Liked..." : "Loading tracks...");
-  spCurListName = title;
-  spCurListUri  = likedSongs ? "" : uri;
-  spTrackCount  = 0;
-  spTrackOffset = 0;
+  spCurIsLiked     = likedSongs;
+  spCurListId      = playlistId;
+  spCurListName    = title;
+  spCurListUri     = likedSongs ? "" : uri;
+  spTrackApiOffset = apiOffset;
+  spTrackCount     = 0;
+  spTrackOffset    = 0;
 
+  // Spotify 2026 Web API: playlists use /items (object under "item"), Liked Songs use /me/tracks ("track")
   String path = likedSongs
-                    ? "/me/tracks?limit=15"
-                    : ("/playlists/" + playlistId + "/tracks?limit=15&fields=items(track(uri,name,artists(name)))");
+                    ? ("/me/tracks?limit=15&offset=" + String(apiOffset))
+                    : ("/playlists/" + playlistId + "/items?limit=15&offset=" + String(apiOffset));
   String resp;
   int code = spApiRequest("GET", path, "", resp);
+  Serial.printf("[SPOTIFY] GET %s -> HTTP %d\n", path.c_str(), code);
   if (code != 200) return;
 
   JsonDocument filter;
+  filter["total"] = true;
   filter["items"][0]["track"]["uri"] = true;
   filter["items"][0]["track"]["name"] = true;
   filter["items"][0]["track"]["artists"][0]["name"] = true;
+  filter["items"][0]["item"]["uri"] = true;
+  filter["items"][0]["item"]["name"] = true;
+  filter["items"][0]["item"]["artists"][0]["name"] = true;
 
   JsonDocument doc;
   if (deserializeJson(doc, resp, DeserializationOption::Filter(filter)) != DeserializationError::Ok) return;
 
+  spTrackTotal = doc["total"] | 0;
   JsonArray arr = doc["items"].as<JsonArray>();
   for (JsonObject it : arr) {
-    if (spTrackCount >= 16) break;
-    JsonObject tr = it["track"];
+    if (spTrackCount >= 15) break;
+    JsonObject tr = it["item"].isNull() ? it["track"].as<JsonObject>() : it["item"].as<JsonObject>();
     if (tr.isNull() || tr["uri"].isNull()) continue;
     spTracks[spTrackCount].uri    = tr["uri"].as<String>();
     spTracks[spTrackCount].name   = tr["name"] | "Track";
@@ -539,42 +554,53 @@ static void drawSpotifyPage() {
   } else if (spView == SP_TRACKS) {
     tft.setFont(&FreeSansBold9pt7b);
     tft.setTextColor(C_SPOTIFY);
-    tft.setCursor(12, 50);
-    tft.print(spTrunc(spCurListName, spCurListUri.length() > 0 ? 12 : 20));
+    tft.setCursor(12, 49);
+    tft.print(spTrunc(spCurListName, spCurListUri.length() > 0 ? 12 : 18));
     tft.setFont(nullptr);
     if (spCurListUri.length() > 0) {
-      tft.fillRoundRect(156, 34, 74, 22, 6, C_SPOTIFY);
-      drawCenteredText("PLAY ALL", 193, 49, nullptr, C_BG);
-    }
-
-    for (int row = 0; row < 3; row++) {
-      int idx = spTrackOffset + row;
-      if (idx >= spTrackCount) break;
-      int y = 60 + row * 44;
-      tft.fillRoundRect(10, y, 220, 38, 8, C_CARD);
-      tft.drawRoundRect(10, y, 220, 38, 8, C_BORDER);
-      tft.setFont(&FreeSansBold9pt7b);
-      tft.setTextColor(C_WHITE);
-      tft.setCursor(16, y + 18);
-      tft.print(spTrunc(spTracks[idx].name, 19));
-      tft.setFont(nullptr);
+      // Crisp centered One UI PLAY pill (y = 32..54, r = 11)
+      tft.fillRoundRect(160, 32, 70, 22, 11, C_SPOTIFY);
+      drawCenteredText("PLAY", 195, 48, &FreeSansBold9pt7b, C_BG);
+    } else if (spTrackTotal > 0) {
+      char cnt[16];
+      snprintf(cnt, sizeof(cnt), "%d-%d/%d",
+               spTrackApiOffset + spTrackOffset + 1,
+               min(spTrackApiOffset + spTrackOffset + 3, spTrackTotal),
+               spTrackTotal);
       tft.setTextSize(1);
       tft.setTextColor(C_TEXT_DIM);
-      tft.setCursor(16, y + 26);
-      tft.print(spTrunc(spTracks[idx].artist, 28));
+      tft.setCursor(230 - static_cast<int>(strlen(cnt)) * 6, 40);
+      tft.print(cnt);
     }
 
-    tft.fillRoundRect(10, 200, 68, 34, 8, C_CARD);
-    tft.drawRoundRect(10, 200, 68, 34, 8, C_CYAN);
-    drawCenteredText("UP", 44, 223, &FreeSansBold9pt7b, C_CYAN);
+    if (spTrackCount == 0) {
+      drawCenteredText("No tracks found", 120, 122, &FreeSansBold9pt7b, C_IDLE);
+    } else {
+      for (int row = 0; row < 3; row++) {
+        int idx = spTrackOffset + row;
+        if (idx >= spTrackCount) break;
+        int y = 60 + row * 44;
+        tft.fillRoundRect(10, y, 220, 38, 14, C_CARD);
+        tft.setFont(&FreeSansBold9pt7b);
+        tft.setTextColor(C_WHITE);
+        tft.setCursor(18, y + 18);
+        tft.print(spTrunc(spTracks[idx].name, 19));
+        tft.setFont(nullptr);
+        tft.setTextSize(1);
+        tft.setTextColor(C_TEXT_DIM);
+        tft.setCursor(18, y + 26);
+        tft.print(spTrunc(spTracks[idx].artist, 28));
+      }
+    }
 
-    tft.fillRoundRect(86, 200, 68, 34, 8, C_CARD);
-    tft.drawRoundRect(86, 200, 68, 34, 8, C_CYAN);
-    drawCenteredText("DN", 120, 223, &FreeSansBold9pt7b, C_CYAN);
+    tft.fillRoundRect(10, 198, 68, 34, 17, C_CARD);
+    drawCenteredText("UP", 44, 221, &FreeSansBold9pt7b, C_CYAN);
 
-    tft.fillRoundRect(162, 200, 68, 34, 8, C_CARD);
-    tft.drawRoundRect(162, 200, 68, 34, 8, C_WHITE);
-    drawCenteredText("BACK", 196, 223, &FreeSansBold9pt7b, C_WHITE);
+    tft.fillRoundRect(86, 198, 68, 34, 17, C_CARD);
+    drawCenteredText("DN", 120, 221, &FreeSansBold9pt7b, C_CYAN);
+
+    tft.fillRoundRect(162, 198, 68, 34, 17, C_CARD);
+    drawCenteredText("BACK", 196, 221, &FreeSansBold9pt7b, C_WHITE);
   }
   flushDisplay();
 }
@@ -714,13 +740,26 @@ static bool handleSpotifyTouch(int16_t tx, int16_t ty) {
         spLastPollMs = millis();
         drawSpotifyPage();
       }
-    } else if (ty >= 198) {
+    } else if (ty >= 196) {
       if (tx < 82) {
-        if (spTrackOffset >= 3) spTrackOffset -= 3;
-        drawSpotifyPage();
+        if (spTrackOffset >= 3) {
+          spTrackOffset -= 3;
+          drawSpotifyPage();
+        } else if (spTrackApiOffset >= 15) {
+          // Fetch previous 15-song page from Spotify!
+          spFetchTracks(spCurIsLiked, spCurListId, spCurListName, spCurListUri, spTrackApiOffset - 15);
+          spTrackOffset = (spTrackCount > 3) ? ((spTrackCount - 1) / 3) * 3 : 0;
+          drawSpotifyPage();
+        }
       } else if (tx < 158) {
-        if (spTrackOffset + 3 < spTrackCount) spTrackOffset += 3;
-        drawSpotifyPage();
+        if (spTrackOffset + 3 < spTrackCount) {
+          spTrackOffset += 3;
+          drawSpotifyPage();
+        } else if (spTrackApiOffset + spTrackCount < spTrackTotal) {
+          // Automatically load next 15 songs from Spotify (unlimited scrolling!)
+          spFetchTracks(spCurIsLiked, spCurListId, spCurListName, spCurListUri, spTrackApiOffset + 15);
+          drawSpotifyPage();
+        }
       } else {
         spView = SP_LIBRARY;
         drawSpotifyPage();
