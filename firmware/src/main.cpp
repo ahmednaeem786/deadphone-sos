@@ -554,6 +554,8 @@ static String buildIcePortalHtml() {
 }
 
 static void sendPortalRedirect() {
+  Serial.printf("[HELP-AP] 302 -> http://%s%s\n",
+                helpWebServer.hostHeader().c_str(), helpWebServer.uri().c_str());
   helpWebServer.sendHeader("Location", String("http://") + WiFi.softAPIP().toString() + "/", true);
   helpWebServer.sendHeader("Cache-Control", "no-cache, no-store, must-revalidate");
   helpWebServer.send(302, "text/plain", "");
@@ -569,6 +571,12 @@ static void startHelpAp() {
   dnsServer.start(53, "*", WiFi.softAPIP());
 
   helpWebServer.on("/", []() {
+    String ipStr = WiFi.softAPIP().toString();
+    if (helpWebServer.hostHeader().length() > 0 && helpWebServer.hostHeader() != ipStr) {
+      sendPortalRedirect();
+      return;
+    }
+    Serial.println("[HELP-AP] 200 -> Serving ICE emergency page");
     helpWebServer.sendHeader("Cache-Control", "no-cache, no-store, must-revalidate");
     helpWebServer.send(200, "text/html", buildIcePortalHtml());
   });
