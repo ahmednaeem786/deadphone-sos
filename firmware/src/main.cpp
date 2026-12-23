@@ -14,6 +14,7 @@
 #include <Fonts/FreeSansBold9pt7b.h>
 #include <Fonts/FreeSansBold12pt7b.h>
 #include <Fonts/FreeSansBold18pt7b.h>
+#include <driver/gpio.h>
 #include <esp_bt.h>
 #include <esp_sleep.h>
 #include <mbedtls/md.h>
@@ -570,6 +571,7 @@ static String buildIcePortalHtml() {
              ".b2{background:#38bdf8}"
              "</style></head><body>"
              "<div class='hdr'>EMERGENCY / ICE INFO</div>"
+             "<div id='clk' style='text-align:center;font-size:12px;color:#94a3b8;margin-top:8px'>Offline ICE Portal</div>"
              "<div class='card'><div class='lbl'>Owner</div><div class='val'>" ICE_NAME "</div>"
              "<div class='lbl'>Blood / Conditions / Allergies</div>"
              "<div class='val'>" ICE_BLOOD_TYPE " &middot; " ICE_CONDITIONS " &middot; Allergy: " ICE_ALLERGIES "</div>"
@@ -579,7 +581,10 @@ static String buildIcePortalHtml() {
              "<a class='btn' href='tel:" + clean1 + "'>Call " ICE_C1_LABEL " (" ICE_C1_PHONE ")</a>"
              "<a class='btn b2' href='tel:" + clean2 + "'>Call " ICE_C2_LABEL " (" ICE_C2_PHONE ")</a>"
              "<a class='btn b2' href='tel:" + clean3 + "'>Call " ICE_C3_LABEL " (" ICE_C3_PHONE ")</a>"
-             "</div></body></html>";
+             "</div><script>(function(){var t=Math.floor(Date.now()/1000);if(t>1700000000){"
+             "fetch('/sync?t='+t).then(function(r){if(r.ok){var e=document.getElementById('clk');"
+             "if(e){e.style.color='#10b981';e.textContent='Device UTC clock auto-synced (offline)';}}})"
+             ".catch(function(){});}})();</script></body></html>";
   return h;
 }
 
@@ -609,6 +614,22 @@ static void startHelpAp() {
     Serial.println("[HELP-AP] 200 -> Serving ICE emergency page");
     helpWebServer.sendHeader("Cache-Control", "no-cache, no-store, must-revalidate");
     helpWebServer.send(200, "text/html", buildIcePortalHtml());
+  });
+  helpWebServer.on("/sync", []() {
+    String tArg = helpWebServer.arg("t");
+    long long ts = strtoll(tArg.c_str(), nullptr, 10);
+    helpWebServer.sendHeader("Cache-Control", "no-cache, no-store, must-revalidate");
+    helpWebServer.sendHeader("Access-Control-Allow-Origin", "*");
+    if (ts >= 1700000000LL) {
+      struct timeval tv;
+      tv.tv_sec = static_cast<time_t>(ts);
+      tv.tv_usec = 0;
+      settimeofday(&tv, nullptr);
+      Serial.printf("[HELP-AP] Offline UTC clock auto-synced from client: %lld\n", ts);
+      helpWebServer.send(200, "text/plain", "OK");
+    } else {
+      helpWebServer.send(400, "text/plain", "BAD_TS");
+    }
   });
   // Universal Captive Portal probe redirects (Android, iOS/macOS, Windows, Linux/Firefox)
   helpWebServer.on("/generate_204", sendPortalRedirect);
@@ -1352,9 +1373,40 @@ static void setMode(BeaconMode newMode, bool tryWifiOnSos = true) {
 }
 
 // ---------------------------------------------------------------------------
+// 5% Battery Clock-Reserve Deep Sleep (keeps internal RTC ticking for weeks)
+// ---------------------------------------------------------------------------
+static void enterClockReserveDeepSleep() {
+  logEvent("[BAT] <=5% Clock-Reserve Deep Sleep (keeping UTC RTC alive)");
+  Serial.println("[BAT] <=5% detected! Entering Clock-Reserve Deep Sleep (press PWR to wake)...");
+  stopHelpAp();
+  BLE.stopAdvertising();
+
+  if (screenOn) {
+    tft.fillScreen(C_BG);
+    drawCenteredText("LOW BATTERY (<=5%)", 120, 106, &FreeSansBold9pt7b, C_SOS);
+    drawCenteredText("CLOCK RESERVE SLEEP", 120, 134, &FreeSansBold9pt7b, C_CYAN);
+    drawCenteredText("RTC kept alive for 2FA", 120, 162, &FreeSans9pt7b, C_TEXT_DIM);
+    delay(1500);
+  }
+  applyBacklight(false);
+  tft.enableDisplay(false);
+
+  // Latch BAT_EN (GPIO 2) HIGH in RTC domain so battery keeps powering the RTC in deep sleep
+  gpio_hold_en(static_cast<gpio_num_t>(PIN_BAT_EN));
+  gpio_deep_sleep_hold_en();
+  // Wake on Power button press (GPIO 5 active LOW)
+  esp_sleep_enable_ext0_wakeup(static_cast<gpio_num_t>(PIN_KEY_PWR), 0);
+  delay(100);
+  esp_deep_sleep_start();
+}
+
+// ---------------------------------------------------------------------------
 // Setup & Loop
 // ---------------------------------------------------------------------------
 void setup() {
+  // Release any RTC deep-sleep hold on BAT_EN so normal 3s power-off still works
+  gpio_deep_sleep_hold_dis();
+  gpio_hold_dis(static_cast<gpio_num_t>(PIN_BAT_EN));
   pinMode(PIN_BAT_EN, OUTPUT);
   digitalWrite(PIN_BAT_EN, HIGH);
 
@@ -1398,7 +1450,11 @@ void setup() {
   tft.setRotation(0);
 
   if (LittleFS.begin(true)) {
-    logEvent("[BOOT] deadphone-sos v2 started (Dual Google+Apple BLE)");
+    if (esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_EXT0) {
+      logEvent("[WAKE] Resumed from 5% Clock-Reserve Deep Sleep (RTC preserved)");
+    } else {
+      logEvent("[BOOT] deadphone-sos v2 started (Dual Google+Apple BLE)");
+    }
   }
 
   BLE.begin("");
@@ -1495,7 +1551,7 @@ void loop() {
     else logEvent("[ALIVE] IDLE / paused");
   }
 
-  // 2. Refresh top header battery & charging trend every 15s
+  // 2. Refresh top header battery & charging trend every 15s (+ 5% Clock-Reserve Deep Sleep)
   if (millis() - lastBatDraw >= 15000) {
     lastBatDraw = millis();
     uint32_t curMv = readBatteryMv();
@@ -1505,6 +1561,18 @@ void loop() {
     }
     if (curMv > 0) lastBatMvSample = curMv;
     if (screenOn) drawStatusHeader();
+
+    // Debounced 5% low-battery guard (2 consecutive 15s checks while NOT charging)
+    static uint8_t lowBatStrikes = 0;
+    int pct = readBatteryPercent();
+    if (pct >= 0 && pct <= 5 && !isCharging()) {
+      lowBatStrikes++;
+      if (lowBatStrikes >= 2) {
+        enterClockReserveDeepSleep();
+      }
+    } else {
+      lowBatStrikes = 0;
+    }
   }
 
   // 2b. Live 1-second refresh on 2FA / TOTP screen

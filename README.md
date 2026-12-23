@@ -45,7 +45,7 @@ When your phone dies or has no service, turn on the box, tap **`OK`** or **`SOS`
   - **PIN-Locked Offline 2FA / TOTP Authenticator (RFC 6238):**
     - Accessible via **`SETUP → 2FA`** behind a 4-digit touchscreen PIN keypad (`PAGE_PIN`).
     - Pure-C HMAC-SHA1 (`mbedtls`) TOTP generator displays live 6-digit codes + 30-second countdown bar + `PREV` / `NEXT` account switcher, 100% compatible with Google Authenticator Base32 secrets stored in local gitignored `keys/totp_secrets.h` (template in `firmware/totp_secrets.example.h`).
-    - Sync exact UTC clock in 1 second over USB via `python tools/sync_time.py` (`U<unix_ts>` Serial command).
+    - **Zero-Internet Universal Auto-Sync + 5% Clock-Reserve Deep Sleep:** Opening `HELP AP` (`SOS-NEED-HELP-OPEN-ME`) from *any* phone, iPad, or laptop silently beams exact UTC via `/sync?t=...` with zero apps or internet (USB `python tools/sync_time.py` also supported). If battery drains to `≤ 5%` while unplugged, the ESP32-S3 automatically stops BLE/LCD and enters **`~15–20 µA` Deep Sleep** (latching `BAT_EN` HIGH via RTC GPIO hold) to keep the UTC clock alive for weeks until recharged.
   - **Charging Detection & Vector Lightning Bolt:** Combines ETA6098 `CHG_STAT` (`GPIO 3`), USB CDC, and voltage-rise detection to display an amber ⚡ lightning bolt in the header and `CHARGING` badge on the Lock Screen.
   - **Interactive Slide-to-Unlock Lock Screen:** Drag the glowing thumb knob across the bottom track to unlock after waking with `PWR` (toggleable in `SETUP` & persisted in NVS alongside PWM brightness and Auto-Off timer); physical `OK` / `SOS` side buttons still work with a `600ms` hold even while locked.
 - **Live Signal Radar Screen (2×2 Metric Cards):**
