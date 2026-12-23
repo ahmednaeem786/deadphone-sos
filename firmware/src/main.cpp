@@ -133,7 +133,8 @@ enum UiPage : uint8_t {
   PAGE_SETTINGS = 3,
   PAGE_ICE = 4,
   PAGE_PIN = 5,
-  PAGE_TOTP = 6
+  PAGE_TOTP = 6,
+  PAGE_SPOTIFY = 7
 };
 
 static BeaconMode  currentMode   = MODE_OK;
@@ -876,14 +877,18 @@ static void drawSettingsPage() {
   tft.drawRoundRect(12, 160, 216, 30, 8, lCol);
   drawCenteredText(lLbl, 120, 181, &FreeSansBold9pt7b, lCol);
 
-  // Bottom dock: [ 2FA ] | [ BACK ] (y = 198..234)
-  tft.fillRoundRect(12, 198, 102, 36, 10, C_CARD);
-  tft.drawRoundRect(12, 198, 102, 36, 10, C_OK);
-  drawCenteredText("2FA", 63, 222, &FreeSansBold9pt7b, C_OK);
+  // Bottom dock: [ 2FA ] | [ MUSIC ] | [ BACK ] (y = 198..234)
+  tft.fillRoundRect(10, 198, 68, 36, 10, C_CARD);
+  tft.drawRoundRect(10, 198, 68, 36, 10, C_OK);
+  drawCenteredText("2FA", 44, 222, &FreeSansBold9pt7b, C_OK);
 
-  tft.fillRoundRect(126, 198, 102, 36, 10, C_CARD);
-  tft.drawRoundRect(126, 198, 102, 36, 10, C_WHITE);
-  drawCenteredText("BACK", 177, 222, &FreeSansBold9pt7b, C_WHITE);
+  tft.fillRoundRect(86, 198, 68, 36, 10, C_CARD);
+  tft.drawRoundRect(86, 198, 68, 36, 10, C_CYAN);
+  drawCenteredText("MUSIC", 120, 222, &FreeSansBold9pt7b, C_CYAN);
+
+  tft.fillRoundRect(162, 198, 68, 36, 10, C_CARD);
+  tft.drawRoundRect(162, 198, 68, 36, 10, C_WHITE);
+  drawCenteredText("BACK", 196, 222, &FreeSansBold9pt7b, C_WHITE);
 }
 
 // ---------------------------------------------------------------------------
@@ -1375,6 +1380,8 @@ static void dumpSdLog() {
   Serial.println("=== SD LOG END ===");
 }
 
+#include "spotify_remote.h"
+
 // ---------------------------------------------------------------------------
 // Live Signal Radar
 // ---------------------------------------------------------------------------
@@ -1690,11 +1697,20 @@ void loop() {
     drawTotpPage();
   }
 
+  // 2c. Live 5-second Now Playing refresh on Spotify Remote
+  if (screenOn && currentPage == PAGE_SPOTIFY && spView == SP_NOW_PLAYING &&
+      spWifiReady && (millis() - spLastPollMs >= 5000)) {
+    spLastPollMs = millis();
+    spFetchNowPlaying();
+    drawSpotifyPage();
+  }
+
   // 3. Auto-dim screen (locks automatically when sleeping if slideLockEnabled)
   unsigned long timeout = (currentPage == PAGE_BEACON || currentPage == PAGE_LOCK)
                               ? screenTimeoutMs
-                              : RADAR_TIMEOUT_MS;
+                              : (currentPage == PAGE_SPOTIFY ? 60000UL : RADAR_TIMEOUT_MS);
   if (screenOn && (millis() - lastUiTouch >= timeout)) {
+    if (currentPage == PAGE_SPOTIFY) closeSpotifyRemote();
     currentPage = slideLockEnabled ? PAGE_LOCK : PAGE_BEACON;
     sliderDragging = false;
     setScreen(false);
@@ -1823,12 +1839,15 @@ void loop() {
         drawSettingsPage();
         delay(260);
       } else if (ty > 194) {
-        if (tx < 120) {
+        if (tx < 82) {
           pinLen = 0;
           pinEntry[0] = '\0';
           pinErrorFlash = false;
           currentPage = PAGE_PIN;
           drawPinPage();
+        } else if (tx < 158) {
+          currentPage = PAGE_SPOTIFY;
+          openSpotifyRemote();
         } else {
           currentPage = PAGE_BEACON;
           drawUi();
@@ -1893,6 +1912,12 @@ void loop() {
         }
         delay(240);
       }
+    } else if (currentPage == PAGE_SPOTIFY) {
+      if (handleSpotifyTouch(tx, ty)) {
+        currentPage = PAGE_BEACON;
+        drawUi();
+      }
+      delay(240);
     }
   } else if (sliderDragging && currentPage == PAGE_LOCK) {
     // Finger lifted before threshold -> snap knob back cleanly
@@ -1945,6 +1970,7 @@ void loop() {
   } else if (pwrPressStart != 0) {
     if (millis() - pwrPressStart > 50 && millis() - pwrPressStart < 1500) {
       if (screenOn) {
+        if (currentPage == PAGE_SPOTIFY) closeSpotifyRemote();
         currentPage = slideLockEnabled ? PAGE_LOCK : PAGE_BEACON;
         setScreen(false);
       } else {

@@ -46,6 +46,11 @@ When your phone dies or has no service, turn on the box, tap **`OK`** or **`SOS`
     - Accessible via **`SETUP → 2FA`** behind a 4-digit touchscreen PIN keypad (`PAGE_PIN`).
     - Pure-C HMAC-SHA1 (`mbedtls`) TOTP generator displays live 6-digit codes + 30-second countdown bar + `PREV` / `NEXT` account switcher, 100% compatible with Google Authenticator Base32 secrets stored in local gitignored `keys/totp_secrets.h` (template in `firmware/totp_secrets.example.h`).
     - **Zero-Internet Universal Auto-Sync + 5% Clock-Reserve Deep Sleep:** Opening `HELP AP` (`SOS-NEED-HELP-OPEN-ME`) from *any* phone, iPad, or laptop silently beams exact UTC via `/sync?t=...` with zero apps or internet (USB `python tools/sync_time.py` also supported). If battery drains to `≤ 5%` while unplugged, the ESP32-S3 automatically stops BLE/LCD and enters **`~15–20 µA` Deep Sleep** (latching `BAT_EN` HIGH via RTC GPIO hold) to keep the UTC clock alive for weeks until recharged.
+  - **Pocket Wi-Fi Spotify Remote (`SETUP → MUSIC`):**
+    - Connects on-demand to the strongest saved 2.4 GHz Wi-Fi in gitignored `keys/wifi_secrets.h` (and turns Wi-Fi back off automatically on `BACK` or screen sleep to preserve battery).
+    - **Now Playing:** Live track title, artist, progress bar, active device name, `<<` / `PLAY-PAUSE` / `>>`, and `V-` / `V+` volume controls.
+    - **Device Switcher (`DEV`):** Lists active Spotify Connect devices (phone, laptop, iPad) and transfers/starts playback with 1 tap.
+    - **Library & Playlists (`LIB`):** Browse **Liked Songs** or your **Playlists**, tap `PLAY ALL` or scroll and tap any individual track to start playing it straight on your phone or laptop. OAuth credentials stored locally in gitignored `keys/spotify_secrets.h` (generated via `python tools/spotify_auth.py`).
   - **Charging Detection & Vector Lightning Bolt:** Combines ETA6098 `CHG_STAT` (`GPIO 3`), USB CDC, and voltage-rise detection to display an amber ⚡ lightning bolt in the header and `CHARGING` badge on the Lock Screen.
   - **Interactive Slide-to-Unlock Lock Screen:** Drag the glowing thumb knob across the bottom track to unlock after waking with `PWR` (toggleable in `SETUP` & persisted in NVS alongside PWM brightness and Auto-Off timer); physical `OK` / `SOS` side buttons still work with a `600ms` hold even while locked.
 - **Live Signal Radar Screen (2×2 Metric Cards):**
@@ -94,12 +99,15 @@ When your phone dies or has no service, turn on the box, tap **`OK`** or **`SOS`
 deadphone-sos/
 ├── firmware/
 │   ├── platformio.ini             # ESP32-S3 PlatformIO config (Arduino 4.x + Adafruit GFX/ST7789)
-│   ├── src/main.cpp               # Dual-network BLE, Wi-Fi SMTP fallback, Touch UI, Radar, LittleFS log
+│   ├── src/main.cpp               # Dual-network BLE, Wi-Fi SMTP fallback, Touch UI, Radar, SD/LittleFS log
+│   ├── src/spotify_remote.h       # On-demand Wi-Fi Spotify Remote (Now Playing, Devices, Playlists, Liked Songs)
 │   ├── wifi_secrets.example.h     # Template for optional keys/wifi_secrets.h
 │   ├── ice_secrets.example.h      # Template for optional keys/ice_secrets.h (personal ICE card)
-│   └── totp_secrets.example.h     # Template for optional keys/totp_secrets.h (2FA PIN & Base32 keys)
+│   ├── totp_secrets.example.h     # Template for optional keys/totp_secrets.h (2FA PIN & Base32 keys)
+│   └── spotify_secrets.example.h  # Template for optional keys/spotify_secrets.h (Spotify Web API OAuth)
 ├── tools/
-│   └── sync_time.py               # 1-second USB UTC clock sync for offline 2FA / TOTP
+│   ├── sync_time.py               # 1-second USB UTC clock sync for offline 2FA / TOTP
+│   └── spotify_auth.py            # One-time local Spotify OAuth helper -> keys/spotify_secrets.h
 ├── cloud-watcher/
 │   ├── google_watcher.py          # Google Find Hub -> Gmail SMTP watcher (6h persisted key refresh)
 │   ├── watcher.py                 # Apple Find My (FindMy.py) -> Gmail SMTP watcher + --login / --test-email
