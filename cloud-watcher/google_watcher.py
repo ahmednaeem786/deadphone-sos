@@ -18,6 +18,7 @@ from __future__ import annotations
 import argparse
 import base64
 import hashlib
+import hmac
 import json
 import os
 import smtplib
@@ -29,6 +30,7 @@ from datetime import datetime, timezone
 from email.message import EmailMessage
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from urllib.parse import parse_qs, urlparse
 
 import requests
 from dotenv import load_dotenv
@@ -98,6 +100,52 @@ TRACKERS = [
 ]
 
 STATE_PATH = REPO_ROOT / os.getenv("GOOGLE_STATE_FILE", "keys/google_state.json")
+HISTORY_PATH = REPO_ROOT / os.getenv("LOCATION_HISTORY_FILE", "keys/location_history.json")
+MAP_TOKEN = os.getenv("MAP_TOKEN", "").strip()
+_HISTORY_LOCK = threading.Lock()
+
+
+def load_history() -> list[dict]:
+    with _HISTORY_LOCK:
+        if HISTORY_PATH.exists():
+            try:
+                data = json.loads(HISTORY_PATH.read_text(encoding="utf-8"))
+                if isinstance(data, list):
+                    return data
+            except json.JSONDecodeError:
+                pass
+    return []
+
+
+def record_location(network: str, label: str, report: dict) -> None:
+    if "latitude" not in report or "longitude" not in report:
+        return
+    entry = {
+        "network": network,
+        "label": label,
+        "timestamp": int(report["timestamp"]),
+        "latitude": round(float(report["latitude"]), 7),
+        "longitude": round(float(report["longitude"]), 7),
+        "accuracy": int(round(float(report.get("accuracy", 0)))),
+        "is_own": bool(report.get("is_own", False)),
+    }
+    with _HISTORY_LOCK:
+        hist: list[dict] = []
+        if HISTORY_PATH.exists():
+            try:
+                raw = json.loads(HISTORY_PATH.read_text(encoding="utf-8"))
+                if isinstance(raw, list):
+                    hist = raw
+            except json.JSONDecodeError:
+                hist = []
+        key = (entry["network"], entry["label"], entry["timestamp"])
+        if any((h.get("network"), h.get("label"), h.get("timestamp")) == key for h in hist):
+            return
+        hist.append(entry)
+        hist.sort(key=lambda r: r.get("timestamp", 0), reverse=True)
+        hist = hist[:40]
+        HISTORY_PATH.parent.mkdir(parents=True, exist_ok=True)
+        HISTORY_PATH.write_text(json.dumps(hist, indent=2), encoding="utf-8")
 
 
 def load_state() -> dict:
@@ -351,6 +399,8 @@ def poll_apple_once(state: dict) -> None:
             print(f"  [APPLE/{label}] No location reports yet.")
             continue
 
+        record_location("Apple Find My", label, latest)
+
         state_key = f"APPLE_{label}"
         last_ts = int(state.get(state_key, 0))
         if latest["timestamp"] <= last_ts:
@@ -372,31 +422,167 @@ def poll_apple_once(state: dict) -> None:
         save_state(state)
 
 
+LIVE_MAP_HTML = """<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="theme-color" content="#05070a">
+<title>deadphone-sos Live Keychain Map</title>
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"/>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+  body { background: #05070a; color: #f8fafc; height: 100dvh; display: flex; flex-direction: column; overflow: hidden; }
+  header { background: #0d121b; border-bottom: 1px solid #1e293b; padding: 12px 16px; display: flex; justify-content: space-between; align-items: center; }
+  .brand { font-weight: 700; font-size: 16px; letter-spacing: .5px; display: flex; align-items: center; gap: 8px; }
+  .dot { width: 10px; height: 10px; border-radius: 50%; background: #10d97c; box-shadow: 0 0 8px #10d97c; }
+  .dot.sos { background: #ff2a4b; box-shadow: 0 0 10px #ff2a4b; }
+  #refreshBtn { background: #1e293b; color: #22d3ee; border: 1px solid #22d3ee; border-radius: 8px; padding: 6px 12px; font-weight: 600; font-size: 13px; cursor: pointer; }
+  #map { flex: 1; width: 100%; background: #0b1017; }
+  .panel { background: #0d121b; border-top: 1px solid #1e293b; padding: 14px 16px; display: flex; flex-direction: column; gap: 8px; }
+  .row { display: flex; justify-content: space-between; align-items: center; font-size: 13px; color: #94a3b8; }
+  .val { color: #f8fafc; font-weight: 600; }
+  .badge { padding: 2px 8px; border-radius: 6px; font-size: 12px; font-weight: 700; }
+  .b-ok { background: #093624; color: #10d97c; }
+  .b-sos { background: #4a0d18; color: #ff2a4b; }
+  .b-net { background: #1e293b; color: #38bdf8; }
+  .gmaps { display: block; text-align: center; background: #10d97c; color: #05070a; text-decoration: none; font-weight: 700; padding: 11px; border-radius: 10px; font-size: 14px; margin-top: 4px; }
+  .gmaps.sos { background: #ff2a4b; color: #fff; }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand"><span id="statusDot" class="dot"></span>DEADPHONE KEYCHAIN</div>
+  <button id="refreshBtn" onclick="loadData()">Refresh</button>
+</header>
+<div id="map"></div>
+<div class="panel" id="panel">
+  <div class="row"><span>Loading latest Google + Apple pins...</span></div>
+</div>
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<script>
+const token = new URLSearchParams(location.search).get("token") || "";
+const map = L.map("map", { zoomControl: false }).setView([3.07, 101.60], 13);
+L.tileLayer("https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png", {
+  attribution: "&copy; OpenStreetMap &copy; CARTO", maxZoom: 19
+}).addTo(map);
+let layerGroup = L.layerGroup().addTo(map);
+let centeredOnce = false;
+
+function relTime(ts) {
+  const s = Math.max(0, Math.floor(Date.now()/1000 - ts));
+  if (s < 60) return s + "s ago";
+  if (s < 3600) return Math.floor(s/60) + "m ago";
+  if (s < 86400) return Math.floor(s/3600) + "h " + Math.floor((s%3600)/60) + "m ago";
+  return Math.floor(s/86400) + "d ago";
+}
+
+async function loadData() {
+  try {
+    const r = await fetch("/api/locations?token=" + encodeURIComponent(token));
+    if (!r.ok) { document.getElementById("panel").innerHTML = "<div class='row'>Unauthorized (check token)</div>"; return; }
+    const data = await r.json();
+    const list = data.locations || [];
+    layerGroup.clearLayers();
+    if (!list.length) {
+      document.getElementById("panel").innerHTML = "<div class='row'>No GPS reports recorded yet. Waiting for next Google/Apple ping...</div>";
+      return;
+    }
+    const pts = [];
+    list.slice(0, 20).forEach((p, idx) => {
+      pts.push([p.latitude, p.longitude]);
+      const isSos = p.label === "SOS";
+      const isApple = (p.network || "").toLowerCase().includes("apple");
+      const col = isSos ? "#ff2a4b" : (isApple ? "#e2e8f0" : "#38bdf8");
+      if (idx === 0 && p.accuracy > 0) {
+        L.circle([p.latitude, p.longitude], { radius: p.accuracy, color: col, fillOpacity: 0.14, weight: 1 }).addTo(layerGroup);
+      }
+      L.circleMarker([p.latitude, p.longitude], {
+        radius: idx === 0 ? 9 : 5, color: "#fff", weight: idx === 0 ? 2 : 1,
+        fillColor: col, fillOpacity: idx === 0 ? 1 : 0.65
+      }).bindPopup(`<b>${p.label}</b> (${p.network})<br>${new Date(p.timestamp*1000).toLocaleString()}<br>±${p.accuracy}m`).addTo(layerGroup);
+    });
+    if (pts.length > 1) L.polyline(pts, { color: "#22d3ee", weight: 2, opacity: 0.55, dashArray: "5,6" }).addTo(layerGroup);
+    const latest = list[0];
+    if (!centeredOnce) { map.setView([latest.latitude, latest.longitude], 16); centeredOnce = true; }
+    const isSos = latest.label === "SOS";
+    document.getElementById("statusDot").className = "dot" + (isSos ? " sos" : "");
+    const gUrl = `https://www.google.com/maps/search/?api=1&query=${latest.latitude},${latest.longitude}`;
+    document.getElementById("panel").innerHTML = `
+      <div class="row">
+        <span><span class="badge ${isSos ? 'b-sos' : 'b-ok'}">${latest.label}</span> <span class="badge b-net">${latest.network}</span></span>
+        <span class="val">${relTime(latest.timestamp)}</span>
+      </div>
+      <div class="row"><span>Updated</span><span class="val">${new Date(latest.timestamp*1000).toLocaleString()}</span></div>
+      <div class="row"><span>Coords / Acc</span><span class="val">${latest.latitude.toFixed(5)}, ${latest.longitude.toFixed(5)} (±${latest.accuracy}m)</span></div>
+      <a class="gmaps ${isSos ? 'sos' : ''}" href="${gUrl}" target="_blank" rel="noopener">Open in Google Maps</a>`;
+  } catch (e) { console.error(e); }
+}
+loadData();
+setInterval(loadData, 60000);
+</script>
+</body>
+</html>
+"""
+
+
 def start_health_server(port: int) -> None:
-    """Lightweight HTTP health endpoint so Render.com + cron-job.org keep the container awake 24/7."""
+    """HTTP server for /health plus token-protected Live Keychain Map (/ & /api/locations)."""
 
     class HealthHandler(BaseHTTPRequestHandler):
-        def _send_ok(self, send_body: bool) -> None:
-            payload = json.dumps({"status": "ok", **_HEALTH_STATE}).encode("utf-8")
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(payload)))
+        def _send_bytes(self, code: int, ctype: str, data: bytes, send_body: bool = True) -> None:
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(data)))
             self.end_headers()
             if send_body:
-                self.wfile.write(payload)
+                self.wfile.write(data)
+
+        def _check_token(self, query: dict) -> bool:
+            if not MAP_TOKEN:
+                return False
+            supplied = (query.get("token") or [""])[0]
+            return hmac.compare_digest(supplied, MAP_TOKEN)
 
         def do_GET(self) -> None:  # noqa: N802
-            self._send_ok(True)
+            parsed = urlparse(self.path)
+            path = parsed.path
+            query = parse_qs(parsed.query)
+
+            if path == "/health":
+                payload = json.dumps({"status": "ok", **_HEALTH_STATE}).encode("utf-8")
+                self._send_bytes(200, "application/json", payload, True)
+                return
+
+            if path == "/api/locations":
+                if not self._check_token(query):
+                    self._send_bytes(403, "application/json", b'{"error":"forbidden"}', True)
+                    return
+                payload = json.dumps({"locations": load_history()}).encode("utf-8")
+                self._send_bytes(200, "application/json", payload, True)
+                return
+
+            if path == "/" and MAP_TOKEN:
+                if not self._check_token(query):
+                    self._send_bytes(403, "text/plain; charset=utf-8", b"403 Forbidden (missing or invalid token)\n", True)
+                    return
+                self._send_bytes(200, "text/html; charset=utf-8", LIVE_MAP_HTML.encode("utf-8"), True)
+                return
+
+            payload = json.dumps({"status": "ok", **_HEALTH_STATE}).encode("utf-8")
+            self._send_bytes(200, "application/json", payload, True)
 
         def do_HEAD(self) -> None:  # noqa: N802
-            self._send_ok(False)
+            payload = json.dumps({"status": "ok", **_HEALTH_STATE}).encode("utf-8")
+            self._send_bytes(200, "application/json", payload, False)
 
         def log_message(self, format: str, *args) -> None:  # noqa: A002
-            return  # Keep Render logs clean
+            return
 
     server = ThreadingHTTPServer(("0.0.0.0", port), HealthHandler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
-    print(f"[HEALTH] HTTP health server listening on 0.0.0.0:{port}")
+    print(f"[WEB] Health & Live Map server listening on 0.0.0.0:{port} (map_enabled={bool(MAP_TOKEN)})")
 
 
 def poll_once() -> None:
@@ -428,6 +614,7 @@ def poll_once() -> None:
             continue
 
         latest = reports[0]
+        record_location("Google Find Hub", label, latest)
         last_ts = int(state.get(label, 0))
         if latest["timestamp"] <= last_ts:
             dt = datetime.fromtimestamp(latest["timestamp"]).strftime("%Y-%m-%d %H:%M:%S")
@@ -462,9 +649,9 @@ def main() -> None:
         poll_once()
         return
 
-    health_port = os.getenv("PORT", "").strip()
-    if health_port.isdigit():
-        start_health_server(int(health_port))
+    web_port = (os.getenv("MAP_PORT", "") or os.getenv("PORT", "")).strip()
+    if web_port.isdigit():
+        start_health_server(int(web_port))
 
     print(f"Watching Google Find Hub every {interval}s. Press Ctrl+C to stop.")
     while True:

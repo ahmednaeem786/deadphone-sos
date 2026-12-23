@@ -37,7 +37,9 @@ When your phone dies or has no service, turn on the box, tap **`OK`** or **`SOS`
   - When **`SOS`** is triggered (and automatically every **3 minutes** while in `SOS`), checks any saved Wi-Fi networks in gitignored `keys/wifi_secrets.h` and up to 3 strongest open public Wi-Fis, verifying real SMTP delivery per network before resuming Dual BLE.
 - **Redesigned 1.54" 240×240 Tactical Smartwatch Touch UI (`ST7789` + `CST816`):**
   - Smooth `FreeSans` / `FreeSansBold` vector typography on a dark-obsidian card layout with custom vector battery capsule icon, live broadcast ring / pause icons, and live `GOOGLE` / `APPLE` + `+20dB` / `+9dB` badges.
-  - **3-Mode Control (`OK` / `IDLE` / `SOS`):** 1-tap **`IDLE`** mode stops BLE broadcasting cleanly without powering off the device.
+  - **4-Mode Control (`OK` / `TAG` / `IDLE` / `SOS`):**
+    - **`OK`** (`100–200ms`, `+9 dBm`), **`SOS`** (`20–30ms`, `+20 dBm` max range), **`TAG`** (ultra-low-power **Lost Keychain Tracker** mode: `800–1000ms`, `+6 dBm`, `15s` Google ↔ Apple slot switch, drops CPU to `80 MHz` when screen sleeps for **2–3+ day battery**), and **`IDLE`** (stops BLE completely without powering off).
+  - **Charging Detection & Vector Lightning Bolt:** Combines ETA6098 `CHG_STAT` (`GPIO 3`), USB CDC, and voltage-rise detection to display an amber ⚡ lightning bolt in the header and `CHARGING` badge on the Lock Screen.
   - **Interactive Slide-to-Unlock Lock Screen:** Drag the glowing thumb knob across the bottom track to unlock after waking with `PWR` (toggleable in `SETUP` & persisted in NVS alongside PWM brightness and Auto-Off timer); physical `OK` / `SOS` side buttons still work with a `600ms` hold even while locked.
 - **Live Signal Radar Screen (2×2 Metric Cards):**
   - 1-tap **`RADAR`** dashboard showing **BLE Total**, **Best RSSI**, **Android / iOS counts**, **Open / Total Wi-Fi APs**, and a **Relay Coverage badge (`STRONG` / `FAIR` / `LOW`)**; automatically pauses & resumes BLE around scans.
@@ -45,6 +47,7 @@ When your phone dies or has no service, turn on the box, tap **`OK`** or **`SOS`
   - Records every boot, mode change, radar snapshot, and 10-minute battery heartbeat across reboots/unplugs.
 - **24/7 Dual-Network Cloud Hosting (Microsoft Azure for Students — True Always-On VM):**
   - Runs `google_watcher.py` as a `systemd` service (`deadphone-watcher.service`) on an Ubuntu 24.04 `Standard_B2ats_v2` VM (free tier eligible, zero credit card, never sleeps), polling **Google Find Hub every 60s** and **Apple Find My every 5 minutes** (single gentle batched request via local `christld/macless-haystack` CoreADI container on `127.0.0.1:6176` — no Mac required and Apple-account-safe).
+  - **Private Live Keychain Map (`MAP_PORT=8080` + `MAP_TOKEN`):** Persists the last 40 decrypted Google + Apple GPS pings in `keys/location_history.json` and serves a token-protected dark-mode mobile Leaflet map (`/?token=...`) with accuracy circles, recent trail, auto-refresh, and 1-tap *Open in Google Maps* (installable to your phone Home Screen as a PWA).
   - Persistent `keys/google_state.json`, direct Gmail SMTP (plus optional `EMAIL_WEBHOOK_URL` HTTPS fallback), and `TZ=Asia/Kuala_Lumpur`.
   - Root `Dockerfile` and manual `.github/workflows/google-watcher.yml` remain available as portable backups.
 
@@ -135,13 +138,12 @@ pio run -d firmware -t upload --upload-port COM8
 
 ## Roadmap (Prioritized Build Order)
 
-1. **Lost Keychain Tracker Mode + Native Android Find Hub App (`esptag` Fast Pair port)** — ultra-low-power multi-day tracking mode (`500–1000ms`) + optional native Fast Pair so the white box appears directly inside Google's official Android Find Hub app with "Play Sound"
-2. **Emergency Info (ICE) Screen + PIN-Locked Dead-Phone Survival Card** — public emergency contact/QR screen + PIN-locked family numbers, addresses, & critical refs
-3. **Offline 2FA / TOTP Authenticator + USB Auto-Typer** — PIN-locked 6-digit TOTP codes + native USB-OTG keyboard auto-type
-4. **Auto Fall / Impact SOS (`QMI8658` 6-axis IMU @ `0x6B`)** — 15s cancel countdown on hard impact + motion-adaptive BLE interval
-5. **Pocket USB / BLE Macro & Media Controller** — native USB-OTG / BLE HID Stream Deck & Spotify controls
-6. **USB MicroSD Card Reader Mode + Pocket Offline Voice Notes (`ES7210` @ `0x40`)** — mount TF slot over USB-C + record `.wav` voice memos / Wi-Fi Voice Memo SOS
-7. **Oracle Always Free VPS Backup** — secondary forever-free always-on Ubuntu VM option if ever moving off Azure for Students
+1. **Emergency Info (ICE) Screen + PIN-Locked Dead-Phone Survival Card** — public emergency contact/QR screen + PIN-locked family numbers, addresses, & critical refs (plus optional `SOS` Captive Portal Wi-Fi Beacon)
+2. **Offline 2FA / TOTP Authenticator + USB Auto-Typer** — PIN-locked 6-digit TOTP codes + native USB-OTG keyboard auto-type
+3. **Auto Fall / Impact SOS (`QMI8658` 6-axis IMU @ `0x6B`)** — 15s cancel countdown on hard impact + motion-adaptive BLE interval
+4. **Pocket USB / BLE Macro & Media Controller** — native USB-OTG / BLE HID Stream Deck & Spotify controls
+5. **USB MicroSD Card Reader Mode + Pocket Offline Voice Notes (`ES7210` @ `0x40`)** — mount TF slot over USB-C + record `.wav` voice memos / Wi-Fi Voice Memo SOS
+6. **Oracle Always Free VPS Backup** — secondary forever-free always-on Ubuntu VM option if ever moving off Azure for Students
 
 ---
 

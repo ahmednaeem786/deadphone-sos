@@ -73,8 +73,9 @@ static constexpr uint16_t C_IDLE_DIM   = 0x39A0;  // Deep amber tint
 static constexpr uint16_t C_GOOGLE     = 0x4D1F;  // Google Blue (#4DA3FF)
 static constexpr uint16_t C_APPLE      = 0xE73D;  // Apple Ice Silver (#E2E8F0)
 static constexpr uint16_t C_CYAN       = 0x269D;  // Cyber Cyan (#22D3EE)
+static constexpr uint16_t C_CYAN_DIM   = 0x09E7;  // Deep cyan tint
 
-enum BeaconMode : uint8_t { MODE_OK = 0, MODE_SOS = 1, MODE_IDLE = 2 };
+enum BeaconMode : uint8_t { MODE_OK = 0, MODE_SOS = 1, MODE_IDLE = 2, MODE_TAG = 3 };
 enum NetworkSlot : uint8_t { SLOT_GOOGLE = 0, SLOT_APPLE = 1 };
 enum UiPage : uint8_t { PAGE_LOCK = 0, PAGE_BEACON = 1, PAGE_RADAR = 2, PAGE_SETTINGS = 3 };
 
@@ -89,6 +90,7 @@ static unsigned long lastWifiSosTry  = 0;
 
 static constexpr unsigned long RADAR_TIMEOUT_MS     = 25000;
 static constexpr unsigned long SLOT_DURATION_MS     = 5000;
+static constexpr unsigned long TAG_SLOT_DURATION_MS = 15000;   // Longer slot window for 2-3+ day TAG mode
 static constexpr unsigned long WIFI_SOS_RETRY_MS    = 180000;  // Retry open Wi-Fi every 3 min in SOS
 
 // Slide-to-Unlock track geometry
@@ -197,8 +199,16 @@ static void applyBacklight(bool on) {
 
 static void setScreen(bool on) {
   screenOn = on;
-  applyBacklight(on);
-  if (on) lastUiTouch = millis();
+  if (on) {
+    setCpuFrequencyMhz(160);
+    applyBacklight(true);
+    lastUiTouch = millis();
+  } else {
+    applyBacklight(false);
+    if (currentMode == MODE_TAG || currentMode == MODE_IDLE) {
+      setCpuFrequencyMhz(80);  // Half clock for multi-day TAG / IDLE battery life
+    }
+  }
 }
 
 static void drawCenteredText(const char *text, int cx, int baselineY, const GFXfont *font, uint16_t color) {
@@ -216,12 +226,14 @@ static void drawCenteredText(const char *text, int cx, int baselineY, const GFXf
 static uint16_t modePrimaryColor(BeaconMode m) {
   if (m == MODE_SOS) return C_SOS;
   if (m == MODE_OK)  return C_OK;
+  if (m == MODE_TAG) return C_CYAN;
   return C_IDLE;
 }
 
 static uint16_t modeDimColor(BeaconMode m) {
   if (m == MODE_SOS) return C_SOS_DIM;
   if (m == MODE_OK)  return C_OK_DIM;
+  if (m == MODE_TAG) return C_CYAN_DIM;
   return C_IDLE_DIM;
 }
 
@@ -337,8 +349,8 @@ static void drawNetworkBadge(const char *toast = nullptr) {
   tft.drawRoundRect(70, 88, 82, 20, 6, netCol);
   drawCenteredText(netTxt, 111, 103, &FreeSansBold9pt7b, netCol);
 
-  const char *pwrTxt = (currentMode == MODE_SOS) ? "+20dB" : "+9dB";
-  uint16_t pwrCol = (currentMode == MODE_SOS) ? C_SOS : C_TEXT_DIM;
+  const char *pwrTxt = (currentMode == MODE_SOS) ? "+20dB" : (currentMode == MODE_TAG ? "+6dB" : "+9dB");
+  uint16_t pwrCol = (currentMode == MODE_SOS) ? C_SOS : (currentMode == MODE_TAG ? C_CYAN : C_TEXT_DIM);
   tft.fillRoundRect(158, 88, 60, 20, 6, C_CARD_DARK);
   drawCenteredText(pwrTxt, 188, 103, &FreeSans9pt7b, pwrCol);
 }
@@ -386,7 +398,9 @@ static void drawLockScreen() {
   tft.drawCircle(120, 92, 46, col);
   tft.drawCircle(120, 92, 34, C_BORDER);
 
-  const char *modeLbl = (currentMode == MODE_SOS) ? "SOS" : (currentMode == MODE_OK ? "OK" : "IDLE");
+  const char *modeLbl = (currentMode == MODE_SOS) ? "SOS"
+                        : (currentMode == MODE_OK ? "OK"
+                        : (currentMode == MODE_TAG ? "TAG" : "IDLE"));
   drawCenteredText(modeLbl, 120, 102, &FreeSansBold18pt7b, C_WHITE);
 
   // Subtitle pill below emblem
@@ -396,7 +410,11 @@ static void drawLockScreen() {
   } else {
     const char *sub = (currentMode == MODE_SOS)
                           ? "DUAL BLE +20dBm ACTIVE"
-                          : (currentMode == MODE_OK ? "DUAL BLE +9dBm ACTIVE" : "BROADCASTING PAUSED");
+                          : (currentMode == MODE_OK
+                                 ? "DUAL BLE +9dBm ACTIVE"
+                                 : (currentMode == MODE_TAG
+                                        ? "KEYCHAIN TAG (LOW PWR)"
+                                        : "BROADCASTING PAUSED"));
     drawCenteredText(sub, 120, 158, &FreeSans9pt7b, col);
   }
 
@@ -428,28 +446,30 @@ static void drawUi(const char *toast = nullptr) {
   tft.setCursor(70, 74);
   if (currentMode == MODE_SOS) tft.print("SOS ON");
   else if (currentMode == MODE_OK) tft.print("OK ON");
+  else if (currentMode == MODE_TAG) tft.print("TAG ON");
   else tft.print("PAUSED");
   tft.setFont(nullptr);
 
   drawNetworkBadge(toast);
 
-  // 3-Mode Action Row: [ OK ] [ IDLE ] [ SOS ] (y = 126..184)
-  struct ModeBtn { int x; const char *lbl; BeaconMode m; uint16_t activeCol; uint16_t dimCol; };
-  ModeBtn btns[3] = {
-    { 10, "OK",   MODE_OK,   C_OK,   C_OK_DIM   },
-    { 86, "IDLE", MODE_IDLE, C_IDLE, C_IDLE_DIM },
-    {162, "SOS",  MODE_SOS,  C_SOS,  C_SOS_DIM  },
+  // 4-Mode Action Row: [ OK ] [ TAG ] [ IDLE ] [ SOS ] (y = 126..184)
+  struct ModeBtn { int x; int w; const char *lbl; BeaconMode m; uint16_t activeCol; };
+  ModeBtn btns[4] = {
+    {  8, 52, "OK",   MODE_OK,   C_OK   },
+    { 65, 52, "TAG",  MODE_TAG,  C_CYAN },
+    {122, 52, "IDLE", MODE_IDLE, C_IDLE },
+    {179, 53, "SOS",  MODE_SOS,  C_SOS  },
   };
 
-  for (int i = 0; i < 3; i++) {
+  for (int i = 0; i < 4; i++) {
     bool active = (currentMode == btns[i].m);
     uint16_t bg  = active ? btns[i].activeCol : C_CARD;
     uint16_t brd = active ? C_WHITE : btns[i].activeCol;
     uint16_t txt = active ? C_BG : btns[i].activeCol;
 
-    tft.fillRoundRect(btns[i].x, 126, 68, 58, 12, bg);
-    tft.drawRoundRect(btns[i].x, 126, 68, 58, 12, brd);
-    drawCenteredText(btns[i].lbl, btns[i].x + 34, 161, &FreeSansBold12pt7b, txt);
+    tft.fillRoundRect(btns[i].x, 126, btns[i].w, 58, 10, bg);
+    tft.drawRoundRect(btns[i].x, 126, btns[i].w, 58, 10, brd);
+    drawCenteredText(btns[i].lbl, btns[i].x + btns[i].w / 2, 160, &FreeSansBold9pt7b, txt);
   }
 
   // Bottom Navigation Dock: [ RADAR ] | [ SETUP ] (y = 192..232)
@@ -633,7 +653,9 @@ static void startBleSlot(BeaconMode mode, NetworkSlot slot) {
   BTAddress customAddr(macLsb, BTAddress::Type::Random);
   BLE.setOwnAddress(customAddr);
 
-  esp_power_level_t targetPwr = (mode == MODE_SOS) ? ESP_PWR_LVL_P20 : ESP_PWR_LVL_P9;
+  esp_power_level_t targetPwr = (mode == MODE_SOS)
+                                    ? ESP_PWR_LVL_P20
+                                    : (mode == MODE_TAG ? ESP_PWR_LVL_P6 : ESP_PWR_LVL_P9);
   esp_err_t pwrErr = esp_ble_tx_power_set(ESP_BLE_PWR_TYPE_ADV, targetPwr);
   esp_ble_tx_power_set(ESP_BLE_PWR_TYPE_DEFAULT, targetPwr);
   esp_power_level_t actualPwr = esp_ble_tx_power_get(ESP_BLE_PWR_TYPE_ADV);
@@ -643,15 +665,17 @@ static void startBleSlot(BeaconMode mode, NetworkSlot slot) {
   adv.setScanResponse(false);
   adv.setType(BLEAdvType::NonConnectable);
   if (mode == MODE_SOS) {
-    adv.setInterval(20, 30);    // BLE spec minimum for fastest passerby pickup
+    adv.setInterval(20, 30);      // BLE spec minimum for fastest passerby pickup
+  } else if (mode == MODE_TAG) {
+    adv.setInterval(800, 1000);   // Ultra-low-power multi-day keychain tracking
   } else {
-    adv.setInterval(100, 200);  // Battery-friendly for OK
+    adv.setInterval(100, 200);    // Balanced check-in interval for OK
   }
   adv.setAdvertisementData(advData);
 
   BTStatus st = adv.start(0);
   Serial.printf("[BLE] Mode=%s | Slot=%s | MAC=%02X:%02X:%02X:%02X:%02X:%02X | txPwr=%+ddBm (err=%d) | st=%d\n",
-                mode == MODE_SOS ? "SOS" : "OK",
+                mode == MODE_SOS ? "SOS" : (mode == MODE_TAG ? "TAG" : "OK"),
                 slot == SLOT_GOOGLE ? "GOOGLE" : "APPLE",
                 macLsb[5], macLsb[4], macLsb[3], macLsb[2], macLsb[1], macLsb[0],
                 actualDbm, static_cast<int>(pwrErr), static_cast<int>(st));
@@ -889,6 +913,8 @@ static void setMode(BeaconMode newMode, bool tryWifiOnSos = true) {
     logEvent("[MODE] SOS ON (20-30ms +20dBm Dual Google+Apple BLE)");
   } else if (newMode == MODE_OK) {
     logEvent("[MODE] OK MODE (100-200ms +9dBm Dual Google+Apple BLE)");
+  } else if (newMode == MODE_TAG) {
+    logEvent("[MODE] TAG KEYCHAIN (800-1000ms +6dBm 80MHz Dual BLE)");
   } else {
     logEvent("[MODE] IDLE / PAUSED (BLE stopped)");
   }
@@ -986,8 +1012,9 @@ void loop() {
   }
 
 #if ENABLE_APPLE_BEACON
-  // 1. Alternate Google Find Hub <-> Apple Find My every 5s (when not IDLE)
-  if (currentMode != MODE_IDLE && (millis() - lastSlotSwitch >= SLOT_DURATION_MS)) {
+  // 1. Alternate Google Find Hub <-> Apple Find My (5s in OK/SOS, 15s in TAG)
+  unsigned long slotDur = (currentMode == MODE_TAG) ? TAG_SLOT_DURATION_MS : SLOT_DURATION_MS;
+  if (currentMode != MODE_IDLE && (millis() - lastSlotSwitch >= slotDur)) {
     lastSlotSwitch = millis();
     currentSlot = (currentSlot == SLOT_GOOGLE) ? SLOT_APPLE : SLOT_GOOGLE;
     startBleSlot(currentMode, currentSlot);
@@ -1014,6 +1041,7 @@ void loop() {
     lastLogBeat = millis();
     if (currentMode == MODE_SOS) logEvent("[ALIVE] SOS broadcasting");
     else if (currentMode == MODE_OK) logEvent("[ALIVE] OK broadcasting");
+    else if (currentMode == MODE_TAG) logEvent("[ALIVE] TAG keychain tracking");
     else logEvent("[ALIVE] IDLE / paused");
   }
 
@@ -1072,10 +1100,13 @@ void loop() {
       }
     } else if (currentPage == PAGE_BEACON) {
       if (ty >= 122 && ty <= 188) {
-        if (tx < 82) {
+        if (tx < 62) {
           Serial.println("[TOUCH] OK");
           setMode(MODE_OK, false);
-        } else if (tx < 158) {
+        } else if (tx < 120) {
+          Serial.println("[TOUCH] TAG");
+          setMode(MODE_TAG, false);
+        } else if (tx < 177) {
           Serial.println("[TOUCH] IDLE");
           setMode(MODE_IDLE, false);
         } else {
