@@ -1081,16 +1081,16 @@ static void drawTotpPage() {
     drawCenteredText("Use HELP AP or USB", 120, 132, &FreeSans9pt7b, C_TEXT_DIM);
   }
 
-  // UTC status line (y = 154..176)
+  // UTC status line (y = 154..176) — tap to force Wi-Fi NTP sync anytime!
   if (timeValid) {
     struct tm tmUtc;
     gmtime_r(&nowUtc, &tmUtc);
-    char tBuf[28];
-    snprintf(tBuf, sizeof(tBuf), "UTC %02d:%02d:%02d  (Offline)",
+    char tBuf[32];
+    snprintf(tBuf, sizeof(tBuf), "UTC %02d:%02d:%02d  (Tap Sync)",
              tmUtc.tm_hour, tmUtc.tm_min, tmUtc.tm_sec);
     drawCenteredText(tBuf, 120, 170, &FreeSans9pt7b, C_TEXT_DIM);
   } else {
-    drawCenteredText("Connect AP to auto-sync", 120, 170, &FreeSans9pt7b, C_TEXT_DIM);
+    drawCenteredText("Tap here for Wi-Fi Sync", 120, 170, &FreeSans9pt7b, C_CYAN);
   }
 
   // 2 BIG One UI Pill Buttons: [ PREV ] [ NEXT ] (106x40px, r = 20)
@@ -1594,6 +1594,90 @@ static void setMode(BeaconMode newMode, bool tryWifiOnSos = true) {
 }
 
 // ---------------------------------------------------------------------------
+// On-Demand Wi-Fi NTP UTC Sync (Saved Wi-Fi + Open Wi-Fi Fallback, Auto-OFF)
+// ---------------------------------------------------------------------------
+static bool syncTimeViaWifiNtp() {
+  auto showSyncStatus = [](const char *line1, const char *line2, uint16_t col) {
+    tft.fillScreen(C_BG);
+    drawStatusHeader();
+    tft.fillRoundRect(14, 72, 212, 92, 18, C_CARD);
+    drawCenteredText(line1, 120, 108, &FreeSansBold9pt7b, col);
+    drawCenteredText(line2, 120, 138, &FreeSans9pt7b, C_TEXT_DIM);
+    flushDisplay();
+  };
+
+  stopHelpAp();
+  showSyncStatus("SYNCING UTC CLOCK", "Scanning Wi-Fi...", C_CYAN);
+
+  WiFi.mode(WIFI_STA);
+  WiFi.disconnect(true);
+  delay(80);
+  int n = WiFi.scanNetworks(false, false);
+
+  String targetSsid = "";
+  String targetPass = "";
+  int bestRssi = -999;
+
+#if HAS_WIFI_SECRETS
+  size_t savedCount = sizeof(SAVED_WIFIS) / sizeof(SAVED_WIFIS[0]);
+  for (int i = 0; i < n; i++) {
+    String scanned = WiFi.SSID(i);
+    for (size_t j = 0; j < savedCount; j++) {
+      if (scanned == SAVED_WIFIS[j].ssid && WiFi.RSSI(i) > bestRssi) {
+        bestRssi = WiFi.RSSI(i);
+        targetSsid = SAVED_WIFIS[j].ssid;
+        targetPass = SAVED_WIFIS[j].password;
+      }
+    }
+  }
+#endif
+
+  // Fallback to strongest open public Wi-Fi if no saved Wi-Fi is in range
+  if (targetSsid.length() == 0) {
+    for (int i = 0; i < n; i++) {
+      if (WiFi.encryptionType(i) == WIFI_AUTH_OPEN && WiFi.SSID(i).length() > 0 && WiFi.RSSI(i) > bestRssi) {
+        bestRssi = WiFi.RSSI(i);
+        targetSsid = WiFi.SSID(i);
+        targetPass = "";
+      }
+    }
+  }
+  WiFi.scanDelete();
+
+  bool synced = false;
+  if (targetSsid.length() > 0) {
+    char msg[32];
+    snprintf(msg, sizeof(msg), "Joining %.20s", targetSsid.c_str());
+    showSyncStatus("SYNCING UTC CLOCK", msg, C_CYAN);
+    if (targetPass.length() > 0) WiFi.begin(targetSsid.c_str(), targetPass.c_str());
+    else WiFi.begin(targetSsid.c_str());
+
+    unsigned long t = millis();
+    while (WiFi.status() != WL_CONNECTED && millis() - t < 7000) delay(120);
+    if (WiFi.status() == WL_CONNECTED) {
+      showSyncStatus("SYNCING UTC CLOCK", "Querying NTP...", C_OK);
+      configTime(0, 0, "pool.ntp.org", "time.google.com");
+      unsigned long nt = millis();
+      while (time(nullptr) < 1700000000 && millis() - nt < 5000) delay(150);
+      synced = (time(nullptr) >= 1700000000);
+    }
+  }
+
+  WiFi.disconnect(true);
+  WiFi.mode(WIFI_OFF);
+
+  if (synced) {
+    logEvent("[TIME] Wi-Fi NTP synced UTC cleanly");
+    showSyncStatus("CLOCK SYNCED!", "Wi-Fi turned OFF", C_OK);
+  } else {
+    showSyncStatus("NO WI-FI FOUND", "Use HELP AP or USB", C_IDLE);
+  }
+  delay(700);
+  lastUiTouch = millis();
+  return synced;
+}
+
+// ---------------------------------------------------------------------------
 // 5% Battery Clock-Reserve Deep Sleep (keeps internal RTC ticking for weeks)
 // ---------------------------------------------------------------------------
 static void enterClockReserveDeepSleep() {
@@ -1920,6 +2004,9 @@ void loop() {
               totpUnlocked = true;
               tileIndex = 4;
               currentPage = PAGE_TOTP;
+              if (time(nullptr) < 1700000000) {
+                syncTimeViaWifiNtp();
+              }
               lastTotpDraw = millis();
               drawTotpPage();
             } else {
@@ -2007,6 +2094,10 @@ void loop() {
               currentPage = PAGE_PIN;
               drawPinPage();
             }
+          } else if (tapY >= 150 && tapY < 180) {
+            syncTimeViaWifiNtp();
+            lastTotpDraw = millis();
+            drawTotpPage();
           } else if (tapY >= 180) {
             if (tapX < 120) totpIdx = (totpIdx == 0) ? (TOTP_COUNT - 1) : (totpIdx - 1);
             else            totpIdx = (totpIdx + 1) % TOTP_COUNT;
