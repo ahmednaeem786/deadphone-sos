@@ -235,10 +235,22 @@ static uint32_t readBatteryMv() {
 static int readBatteryPercent() {
   uint32_t batMv = readBatteryMv();
   if (batMv == 0) return -1;
-  int pct = map(static_cast<int>(batMv), 3500, 4180, 0, 100);
-  if (pct < 0) pct = 0;
-  if (pct > 100) pct = 100;
-  return pct;
+  // Compensate ~95mV charger-rail boost while ETA6098 is actively charging (CHG_STAT LOW)
+  int mv = static_cast<int>(batMv);
+  if (digitalRead(PIN_CHG_STAT) == LOW) mv -= 95;
+
+  // 11-point LiPo discharge curve calibrated from real 18.2h MicroSD discharge log (3520-4080mV)
+  static const int16_t kMv[11]  = { 3520, 3560, 3600, 3650, 3700, 3760, 3830, 3900, 3970, 4030, 4080 };
+  static const int8_t  kPct[11] = {    0,    5,   10,   20,   30,   40,   50,   65,   80,   90,  100 };
+
+  if (mv <= kMv[0]) return 0;
+  if (mv >= kMv[10]) return 100;
+  for (int i = 0; i < 10; i++) {
+    if (mv >= kMv[i] && mv <= kMv[i + 1]) {
+      return map(mv, kMv[i], kMv[i + 1], kPct[i], kPct[i + 1]);
+    }
+  }
+  return 100;
 }
 
 static bool isCharging() {
@@ -246,9 +258,6 @@ static bool isCharging() {
   if (digitalRead(PIN_CHG_STAT) == LOW) return true;
   // 2. USB CDC data connection (laptop/PC USB port)
   if (Serial) return true;
-  // 3. Voltage-rise / float-charge heuristic (wall adapter with no USB data)
-  uint32_t mv = readBatteryMv();
-  if (mv >= 4195 || batRisingFlag) return true;
   return false;
 }
 

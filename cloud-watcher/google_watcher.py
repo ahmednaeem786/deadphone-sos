@@ -317,6 +317,7 @@ REFRESH_INTERVAL_SECONDS = 6 * 3600  # Only re-announce every 6 hours (persisted
 APPLE_POLL_INTERVAL_SECONDS = int(os.getenv("APPLE_POLL_INTERVAL_SECONDS", "300"))  # Gentle 5m Apple poll!
 APPLE_ENDPOINT_URL = os.getenv("APPLE_ENDPOINT_URL", "http://127.0.0.1:6176").strip()
 STALE_STARTUP_SECONDS = int(os.getenv("STALE_STARTUP_SECONDS", "900"))  # Skip alerts >15m old on fresh boot
+OK_SEND_EMAIL = os.getenv("OK_SEND_EMAIL", "0").strip().lower() in ("1", "true", "yes")  # OK/TAG = Map-only by default; SOS always emails!
 _HEALTH_STATE = {"started_at": int(time.time()), "last_poll_ts": 0, "polls": 0}
 
 
@@ -416,8 +417,11 @@ def poll_apple_once(state: dict) -> None:
             save_state(state)
             continue
 
-        print(f"  [APPLE/{label}] NEW PING! Sending email alert...")
-        format_and_send(label, desc, latest, source_label="Apple Find My (crowdsourced)")
+        if label == "SOS" or OK_SEND_EMAIL:
+            print(f"  [APPLE/{label}] NEW PING! Sending email alert...")
+            format_and_send(label, desc, latest, source_label="Apple Find My (crowdsourced)")
+        else:
+            print(f"  [APPLE/{label}] NEW PING updated on Live Map (email silenced for OK/TAG).")
         state[state_key] = latest["timestamp"]
         save_state(state)
 
@@ -631,8 +635,11 @@ def poll_once() -> None:
             save_state(state)
             continue
 
-        print(f"  [{label}] NEW PING! Sending email alert...")
-        format_and_send(label, description, latest)
+        if label == "SOS" or OK_SEND_EMAIL:
+            print(f"  [{label}] NEW PING! Sending email alert...")
+            format_and_send(label, description, latest)
+        else:
+            print(f"  [{label}] NEW PING updated on Live Map (email silenced for OK/TAG).")
         state[label] = latest["timestamp"]
         save_state(state)
 
