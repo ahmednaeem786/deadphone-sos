@@ -134,7 +134,8 @@ enum UiPage : uint8_t {
   PAGE_ICE = 4,
   PAGE_PIN = 5,
   PAGE_TOTP = 6,
-  PAGE_SPOTIFY = 7
+  PAGE_SPOTIFY = 7,
+  PAGE_WIFI = 8
 };
 
 static BeaconMode  currentMode   = MODE_OK;
@@ -908,20 +909,23 @@ static void drawSettingsPage() {
   tft.drawRoundRect(126, 82, 92, 28, 8, C_BORDER);
   drawCenteredText("+", 172, 102, &FreeSansBold12pt7b, C_WHITE);
 
-  // Auto-Off full-width One UI pill toggle (y = 126..170, r = 20)
-  char tLbl[28];
-  snprintf(tLbl, sizeof(tLbl), "Auto-Off: %lus", screenTimeoutMs / 1000);
-  tft.fillRoundRect(12, 126, 216, 44, 20, C_CARD);
-  tft.drawRoundRect(12, 126, 216, 44, 20, C_CYAN_DIM);
-  drawCenteredText(tLbl, 120, 154, &FreeSansBold9pt7b, C_CYAN);
+  // Compact 2-column One UI pill toggles: [ Off: Xs ] | [ Lock: ON/OFF ] (y = 122..164)
+  char tLbl[16];
+  snprintf(tLbl, sizeof(tLbl), "Off: %lus", screenTimeoutMs / 1000);
+  tft.fillRoundRect(10, 122, 106, 42, 18, C_CARD);
+  tft.drawRoundRect(10, 122, 106, 42, 18, C_CYAN_DIM);
+  drawCenteredText(tLbl, 63, 148, &FreeSansBold9pt7b, C_CYAN);
 
-  // Slide-Lock full-width One UI pill toggle (y = 178..222, r = 20)
-  char lLbl[28];
-  snprintf(lLbl, sizeof(lLbl), "Slide Lock: %s", slideLockEnabled ? "ON" : "OFF");
+  char lLbl[16];
+  snprintf(lLbl, sizeof(lLbl), "Lock: %s", slideLockEnabled ? "ON" : "OFF");
   uint16_t lCol = slideLockEnabled ? C_OK : C_TEXT_DIM;
-  tft.fillRoundRect(12, 178, 216, 44, 20, C_CARD);
-  tft.drawRoundRect(12, 178, 216, 44, 20, slideLockEnabled ? C_OK_DIM : C_BORDER);
-  drawCenteredText(lLbl, 120, 206, &FreeSansBold9pt7b, lCol);
+  tft.fillRoundRect(124, 122, 106, 42, 18, C_CARD);
+  tft.drawRoundRect(124, 122, 106, 42, 18, slideLockEnabled ? C_OK_DIM : C_BORDER);
+  drawCenteredText(lLbl, 177, 148, &FreeSansBold9pt7b, lCol);
+
+  // Full-width BIG One UI Cobalt Pill: [ WI-FI NETWORKS ] (y = 172..222, 220x50px!)
+  tft.fillRoundRect(10, 172, 220, 50, 22, C_GOOGLE);
+  drawCenteredText("WI-FI NETWORKS", 120, 203, &FreeSansBold9pt7b, C_WHITE);
 
   drawTileDots(5, C_GOOGLE);
   flushDisplay();
@@ -1432,6 +1436,7 @@ static void dumpSdLog() {
   Serial.println("=== SD LOG END ===");
 }
 
+#include "wifi_manager.h"
 #include "spotify_remote.h"
 
 static void drawCurrentTile() {
@@ -1627,19 +1632,15 @@ static bool syncTimeViaWifiNtp() {
   String targetPass = "";
   int bestRssi = -999;
 
-#if HAS_WIFI_SECRETS
-  size_t savedCount = sizeof(SAVED_WIFIS) / sizeof(SAVED_WIFIS[0]);
   for (int i = 0; i < n; i++) {
     String scanned = WiFi.SSID(i);
-    for (size_t j = 0; j < savedCount; j++) {
-      if (scanned == SAVED_WIFIS[j].ssid && WiFi.RSSI(i) > bestRssi) {
-        bestRssi = WiFi.RSSI(i);
-        targetSsid = SAVED_WIFIS[j].ssid;
-        targetPass = SAVED_WIFIS[j].password;
-      }
+    String foundPass;
+    if (lookupSavedWifiPass(scanned, foundPass) && WiFi.RSSI(i) > bestRssi) {
+      bestRssi = WiFi.RSSI(i);
+      targetSsid = scanned;
+      targetPass = foundPass;
     }
   }
-#endif
 
   // Fallback to strongest open public Wi-Fi if no saved Wi-Fi is in range
   if (targetSsid.length() == 0) {
@@ -1726,6 +1727,7 @@ void setup() {
   digitalWrite(PIN_BAT_EN, HIGH);
 
   prefs.begin("deadphone", false);
+  initWifiStore();
   lcdBrightnessPct = prefs.getUChar("bright", 35);
   screenTimeoutMs  = prefs.getULong("timeout", 8000);
   slideLockEnabled = prefs.getBool("slidelock", true);
@@ -1862,10 +1864,21 @@ void loop() {
   }
 #endif
 
-  // 1c. Service Captive Portal DNS + HTTP when HELP AP is active
-  if (helpApActive) {
+  // 1c. Service Captive Portal DNS + HTTP when HELP AP or Wi-Fi Setup AP is active
+  if (helpApActive || wifiSetupApActive) {
     dnsServer.processNextRequest();
     helpWebServer.handleClient();
+  }
+  if (wifiSavePending) {
+    wifiSavePending = false;
+    String s = wifiPendingSsid;
+    String p = wifiPendingPass;
+    delay(400);  // Let phone receive HTTP 200 response
+    stopWifiSetupAp();
+    saveWifiToNvs(s, p);
+    connectAndTestWifi(s, p);
+    scanNearbyWifis();
+    if (screenOn && currentPage == PAGE_WIFI) drawWifiPage();
   }
 
   // Periodic battery heartbeat log every 10 minutes
@@ -1931,9 +1944,10 @@ void loop() {
   // 3. Auto-dim screen (locks automatically when sleeping if slideLockEnabled)
   unsigned long timeout = (currentPage == PAGE_BEACON || currentPage == PAGE_LOCK)
                               ? screenTimeoutMs
-                              : (currentPage == PAGE_SPOTIFY ? 60000UL : RADAR_TIMEOUT_MS);
+                              : ((currentPage == PAGE_SPOTIFY || currentPage == PAGE_WIFI) ? 90000UL : RADAR_TIMEOUT_MS);
   if (screenOn && (millis() - lastUiTouch >= timeout)) {
     if (currentPage == PAGE_SPOTIFY) closeSpotifyRemote();
+    if (currentPage == PAGE_WIFI) stopWifiSetupAp();
     totpUnlocked = false;
     currentPage = slideLockEnabled ? PAGE_LOCK : PAGE_BEACON;
     if (!slideLockEnabled) tileIndex = 0;
@@ -2042,7 +2056,8 @@ void loop() {
         gestLastY = ty;
         int16_t dx = gestLastX - gestStartX;
         int16_t dy = gestLastY - gestStartY;
-        bool canSwipe = !(currentPage == PAGE_ICE && iceReturnPage == PAGE_LOCK);
+        bool canSwipe = !(currentPage == PAGE_ICE && iceReturnPage == PAGE_LOCK) &&
+                        (currentPage != PAGE_WIFI);
         if (canSwipe && !gestSwiped && abs(dx) >= 55 && abs(dx) > abs(dy) * 1.4f) {
           gestSwiped = true;
           switchTile(dx < 0 ? +1 : -1);
@@ -2119,15 +2134,26 @@ void loop() {
             prefs.putUChar("bright", lcdBrightnessPct);
             applyBacklight(true);
             drawSettingsPage();
-          } else if (tapY >= 124 && tapY <= 172) {
-            if (screenTimeoutMs == 5000) screenTimeoutMs = 8000;
-            else if (screenTimeoutMs == 8000) screenTimeoutMs = 15000;
-            else screenTimeoutMs = 5000;
-            prefs.putULong("timeout", screenTimeoutMs);
+          } else if (tapY >= 120 && tapY <= 166) {
+            if (tapX < 120) {
+              if (screenTimeoutMs == 5000) screenTimeoutMs = 8000;
+              else if (screenTimeoutMs == 8000) screenTimeoutMs = 15000;
+              else screenTimeoutMs = 5000;
+              prefs.putULong("timeout", screenTimeoutMs);
+            } else {
+              slideLockEnabled = !slideLockEnabled;
+              prefs.putBool("slidelock", slideLockEnabled);
+            }
             drawSettingsPage();
-          } else if (tapY >= 176 && tapY <= 226) {
-            slideLockEnabled = !slideLockEnabled;
-            prefs.putBool("slidelock", slideLockEnabled);
+          } else if (tapY >= 170 && tapY <= 226) {
+            currentPage = PAGE_WIFI;
+            scanNearbyWifis();
+            drawWifiPage();
+          }
+        } else if (currentPage == PAGE_WIFI) {
+          if (handleWifiTouch(tapX, tapY)) {
+            tileIndex = 5;
+            currentPage = PAGE_SETTINGS;
             drawSettingsPage();
           }
         }

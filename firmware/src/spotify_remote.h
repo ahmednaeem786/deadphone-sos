@@ -127,31 +127,32 @@ static bool spConnectWifi() {
   delay(80);
 
   int n = WiFi.scanNetworks(false, false);
-  int bestIdx = -1;
+  String bestSsid = "";
+  String bestPass = "";
   int bestRssi = -999;
-  size_t savedCount = sizeof(SAVED_WIFIS) / sizeof(SAVED_WIFIS[0]);
   for (int i = 0; i < n; i++) {
     String scanned = WiFi.SSID(i);
-    for (size_t j = 0; j < savedCount; j++) {
-      if (scanned == SAVED_WIFIS[j].ssid && WiFi.RSSI(i) > bestRssi) {
-        bestRssi = WiFi.RSSI(i);
-        bestIdx = static_cast<int>(j);
-      }
+    String foundPass;
+    if (lookupSavedWifiPass(scanned, foundPass) && WiFi.RSSI(i) > bestRssi) {
+      bestRssi = WiFi.RSSI(i);
+      bestSsid = scanned;
+      bestPass = foundPass;
     }
   }
   WiFi.scanDelete();
 
-  if (bestIdx >= 0) {
+  if (bestSsid.length() > 0) {
     char msg[40];
-    snprintf(msg, sizeof(msg), "Joining %.22s", SAVED_WIFIS[bestIdx].ssid);
+    snprintf(msg, sizeof(msg), "Joining %.22s", bestSsid.c_str());
     drawSpotifyLoading(msg);
-    WiFi.begin(SAVED_WIFIS[bestIdx].ssid, SAVED_WIFIS[bestIdx].password);
+    if (bestPass.length() > 0) WiFi.begin(bestSsid.c_str(), bestPass.c_str());
+    else WiFi.begin(bestSsid.c_str());
     unsigned long t = millis();
     while (WiFi.status() != WL_CONNECTED && millis() - t < 8000) delay(120);
     if (WiFi.status() == WL_CONNECTED) {
       spWifiReady = true;
       Serial.printf("[SPOTIFY] Wi-Fi connected: %s (%s)\n",
-                    SAVED_WIFIS[bestIdx].ssid, WiFi.localIP().toString().c_str());
+                    bestSsid.c_str(), WiFi.localIP().toString().c_str());
       if (time(nullptr) < 1700000000) {
         configTime(0, 0, "pool.ntp.org", "time.google.com");
       }

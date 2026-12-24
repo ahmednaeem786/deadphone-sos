@@ -52,6 +52,9 @@ When your phone dies or has no service, turn on the box, tap **`OK`** or **`SOS`
     - **Now Playing:** Live track title, artist, progress bar, active device name, `<<` / `PLAY-PAUSE` / `>>`, and `V-` / `V+` volume controls.
     - **Device Switcher (`DEV`):** Lists active Spotify Connect devices (phone, laptop, iPad) and transfers/starts playback with 1 tap.
     - **Library & Playlists (`LIB`):** Browse **Liked Songs** or your **Playlists**, tap `PLAY ALL` or scroll and tap any individual track to start playing it straight on your phone or laptop. OAuth credentials stored locally in gitignored `keys/spotify_secrets.h` (generated via `python tools/spotify_auth.py`).
+  - **Nearby Wi-Fi Selector + Phone-Assisted Setup Portal (`Settings → WI-FI NETWORKS`):**
+    - Scans nearby 2.4 GHz networks (`SSID`, RSSI, `OPEN`/`SAVED`/`LOCK` badges) — tap any Open or Saved network to connect & NTP-sync immediately.
+    - Tap **`+PHONE`** (or tap any locked network) to spin up `DEADPHONE-WIFI-SETUP` (`192.168.4.1` captive portal) so you can type any Wi-Fi password on your phone's full keyboard and persist up to 10 custom networks permanently in NVS (automatically shared across Spotify Remote, 2FA NTP Sync, and Instant Wi-Fi SOS).
   - **Charging Detection & Vector Lightning Bolt:** Combines ETA6098 `CHG_STAT` (`GPIO 3`), USB CDC, and voltage-rise detection to display an amber ⚡ lightning bolt in the header and `CHARGING` badge on the Lock Screen.
   - **Interactive Slide-to-Unlock Lock Screen:** Drag the glowing thumb knob across the bottom track to unlock after waking with `PWR` (toggleable in `SETUP` & persisted in NVS alongside PWM brightness and Auto-Off timer); physical `OK` / `SOS` side buttons still work with a `600ms` hold even while locked.
 - **Live Signal Radar Screen (2×2 Metric Cards):**
@@ -101,6 +104,7 @@ deadphone-sos/
 ├── firmware/
 │   ├── platformio.ini             # ESP32-S3 PlatformIO config (Arduino 4.x + Adafruit GFX/ST7789)
 │   ├── src/main.cpp               # Dual-network BLE, Wi-Fi SMTP fallback, Touch UI, Radar, SD/LittleFS log
+│   ├── src/wifi_manager.h         # Nearby 2.4GHz Wi-Fi scanner + Phone Setup Portal (NVS-persisted)
 │   ├── src/spotify_remote.h       # On-demand Wi-Fi Spotify Remote (Now Playing, Devices, Playlists, Liked Songs)
 │   ├── wifi_secrets.example.h     # Template for optional keys/wifi_secrets.h
 │   ├── ice_secrets.example.h      # Template for optional keys/ice_secrets.h (personal ICE card)
