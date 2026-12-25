@@ -611,7 +611,9 @@ def start_health_server(port: int) -> None:
                     if len(wav_bytes) < 100:
                         self._send_bytes(400, "text/plain", b"Audio too short", True)
                         return
-                    envelope = ai_voice.handle_voice_turn(wav_bytes)
+                    history = load_history()
+                    latest_loc = history[0] if history else None
+                    envelope = ai_voice.handle_voice_turn(wav_bytes, latest_loc=latest_loc)
                     self._send_bytes(200, "application/octet-stream", envelope, True)
                 except Exception as exc:
                     print(f"  [AI-VOICE] Error: {exc}")

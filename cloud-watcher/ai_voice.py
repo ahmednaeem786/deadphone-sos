@@ -16,6 +16,7 @@ import struct
 import subprocess
 import time
 import wave
+from datetime import datetime, timedelta, timezone
 
 import edge_tts
 import requests
@@ -36,6 +37,129 @@ SYSTEM_PROMPT = (
 
 _HISTORY: list[dict] = []
 _LAST_TURN_TS: float = 0.0
+
+_GEO_CACHE: dict = {"lat": None, "lon": None, "place": ""}
+_WEATHER_CACHE: dict = {"lat": None, "lon": None, "ts": 0.0, "summary": "", "tz_name": "Asia/Kuala_Lumpur", "utc_offset": 8 * 3600}
+
+_WMO_CODES = {
+    0: "Clear sky",
+    1: "Mainly clear",
+    2: "Partly cloudy",
+    3: "Overcast",
+    45: "Foggy",
+    48: "Depositing rime fog",
+    51: "Light drizzle",
+    53: "Moderate drizzle",
+    55: "Dense drizzle",
+    61: "Slight rain",
+    63: "Moderate rain",
+    65: "Heavy rain",
+    80: "Light rain showers",
+    81: "Moderate rain showers",
+    82: "Heavy rain showers",
+    95: "Thunderstorm",
+    96: "Thunderstorm with slight hail",
+    99: "Thunderstorm with heavy hail",
+}
+
+
+def _get_live_context(latest_loc: dict | None = None) -> str:
+    """Build live local time, beacon GPS city/area, and Open-Meteo weather context."""
+    lat = 3.0706
+    lon = 101.6027
+    if isinstance(latest_loc, dict) and "latitude" in latest_loc and "longitude" in latest_loc:
+        try:
+            lat = float(latest_loc["latitude"])
+            lon = float(latest_loc["longitude"])
+        except (TypeError, ValueError):
+            pass
+
+    now = time.time()
+
+    # 1) Reverse-geocode area when beacon moves > ~500m (cached)
+    moved_geo = (
+        _GEO_CACHE["lat"] is None
+        or abs(lat - _GEO_CACHE["lat"]) > 0.005
+        or abs(lon - _GEO_CACHE["lon"]) > 0.005
+    )
+    if moved_geo or not _GEO_CACHE["place"]:
+        try:
+            r = requests.get(
+                "https://nominatim.openstreetmap.org/reverse",
+                params={"format": "jsonv2", "lat": f"{lat:.5f}", "lon": f"{lon:.5f}", "zoom": 14},
+                headers={"User-Agent": "deadphone-sos-companion/1.0"},
+                timeout=4,
+            )
+            if r.status_code == 200:
+                addr = r.json().get("address", {})
+                parts = []
+                for k in ("suburb", "neighbourhood", "town", "city", "state", "country"):
+                    val = addr.get(k)
+                    if val and val not in parts:
+                        parts.append(val)
+                if parts:
+                    _GEO_CACHE["place"] = ", ".join(parts[:4])
+                    _GEO_CACHE["lat"] = lat
+                    _GEO_CACHE["lon"] = lon
+        except Exception:
+            pass
+
+    # 2) Fetch live Open-Meteo weather + local timezone (10-min TTL)
+    moved_wx = (
+        _WEATHER_CACHE["lat"] is None
+        or abs(lat - _WEATHER_CACHE["lat"]) > 0.01
+        or abs(lon - _WEATHER_CACHE["lon"]) > 0.01
+    )
+    if moved_wx or (now - _WEATHER_CACHE["ts"]) > 600 or not _WEATHER_CACHE["summary"]:
+        try:
+            r = requests.get(
+                "https://api.open-meteo.com/v1/forecast",
+                params={
+                    "latitude": f"{lat:.4f}",
+                    "longitude": f"{lon:.4f}",
+                    "current": "temperature_2m,relative_humidity_2m,apparent_temperature,weather_code,wind_speed_10m",
+                    "daily": "temperature_2m_max,temperature_2m_min,precipitation_probability_max",
+                    "timezone": "auto",
+                    "forecast_days": 1,
+                },
+                timeout=4,
+            )
+            if r.status_code == 200:
+                d = r.json()
+                cur = d.get("current", {})
+                daily = d.get("daily", {})
+                code = int(cur.get("weather_code", -1))
+                cond = _WMO_CODES.get(code, "Mixed conditions")
+                temp = cur.get("temperature_2m")
+                feels = cur.get("apparent_temperature")
+                hum = cur.get("relative_humidity_2m")
+                wind = cur.get("wind_speed_10m")
+                hi = (daily.get("temperature_2m_max") or [None])[0]
+                lo = (daily.get("temperature_2m_min") or [None])[0]
+                rain = (daily.get("precipitation_probability_max") or [None])[0]
+                _WEATHER_CACHE["summary"] = (
+                    f"{temp}°C (feels like {feels}°C), {cond}, humidity {hum}%, wind {wind} km/h. "
+                    f"Today's high {hi}°C, low {lo}°C, rain chance {rain}%."
+                )
+                _WEATHER_CACHE["tz_name"] = d.get("timezone") or _WEATHER_CACHE["tz_name"]
+                _WEATHER_CACHE["utc_offset"] = int(d.get("utc_offset_seconds", _WEATHER_CACHE["utc_offset"]))
+                _WEATHER_CACHE["lat"] = lat
+                _WEATHER_CACHE["lon"] = lon
+                _WEATHER_CACHE["ts"] = now
+        except Exception:
+            pass
+
+    tz = timezone(timedelta(seconds=_WEATHER_CACHE["utc_offset"]))
+    local_dt = datetime.now(tz).strftime("%A, %b %d, %Y, %I:%M %p")
+    lines = [
+        "\n\nLive context right now (use directly if the user asks about time, location, or weather):",
+        f"- Local date and time: {local_dt} ({_WEATHER_CACHE['tz_name']})",
+    ]
+    if _GEO_CACHE["place"]:
+        lines.append(f"- User's current location (live beacon GPS): {_GEO_CACHE['place']}")
+    if _WEATHER_CACHE["summary"]:
+        lines.append(f"- Live weather there: {_WEATHER_CACHE['summary']}")
+    return "\n".join(lines)
 
 
 def reset_chat() -> None:
@@ -72,7 +196,7 @@ def normalize_far_field_wav(wav_bytes: bytes) -> bytes:
         return wav_bytes
 
 
-def _call_gemini_audio(wav_bytes: bytes) -> str:
+def _call_gemini_audio(wav_bytes: bytes, latest_loc: dict | None = None) -> str:
     global _HISTORY, _LAST_TURN_TS
     api_key = os.getenv("GEMINI_API_KEY", "").strip()
     if not api_key:
@@ -97,8 +221,9 @@ def _call_gemini_audio(wav_bytes: bytes) -> str:
     # Keep only text-only past turns in memory + current audio turn to stay fast & light
     contents = list(_HISTORY[-(MAX_TURNS * 2) :]) + [user_turn]
 
+    live_ctx = _get_live_context(latest_loc)
     payload = {
-        "system_instruction": {"parts": [{"text": SYSTEM_PROMPT}]},
+        "system_instruction": {"parts": [{"text": SYSTEM_PROMPT + live_ctx}]},
         "contents": contents,
         "generationConfig": {
             "temperature": 0.7,
@@ -190,10 +315,10 @@ def synthesize_pcm_16k(text: str) -> bytes:
     return proc.stdout if proc.returncode == 0 else b""
 
 
-def handle_voice_turn(wav_bytes: bytes) -> bytes:
+def handle_voice_turn(wav_bytes: bytes, latest_loc: dict | None = None) -> bytes:
     """Process one voice turn and return [4B LE text_len][UTF-8 text][16kHz mono PCM]."""
     t0 = time.time()
-    reply_text = _call_gemini_audio(wav_bytes)
+    reply_text = _call_gemini_audio(wav_bytes, latest_loc=latest_loc)
     t1 = time.time()
     pcm_bytes = synthesize_pcm_16k(reply_text)
     t2 = time.time()
