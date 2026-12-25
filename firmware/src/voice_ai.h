@@ -21,8 +21,8 @@ enum AiState : uint8_t {
 };
 
 static constexpr size_t AI_PREROLL_BYTES = 19200;   // 0.6s @ 16kHz mono 16-bit (never clips 1st word)
-static constexpr size_t AI_MAX_PCM_BYTES = 240000;  // 7.5s max spoken turn
-static constexpr size_t AI_MAX_RX_BYTES  = 520000;  // ~16s Neural TTS reply PCM
+static constexpr size_t AI_MAX_PCM_BYTES = 960000;  // 30.0s max spoken turn (PSRAM)
+static constexpr size_t AI_MAX_RX_BYTES  = 800000;  // ~25s Neural TTS reply PCM
 
 static AiState       aiState        = AI_IDLE;
 static bool          aiWifiReady    = false;
@@ -108,6 +108,19 @@ static void drawAiWrappedText(const String &txt, int x, int y, int maxCharsPerLi
     tft.print(txt.substring(pos, end));
     pos = end;
     line++;
+  }
+}
+
+static void drawAiBarsFast(uint16_t eyeCol) {
+  // Fast partial SPI update (<1ms) of ONLY the 7-bar audio meter so touch & swipes stay silky-smooth!
+  lcd.fillRect(62, 120, 116, 28, C_BG);
+  int level = map(min<int>(aiLiveRms, 2200), 80, 2200, 4, 24);
+  if (level < 4) level = 4;
+  for (int i = 0; i < 7; i++) {
+    int h = level - abs(i - 3) * 4;
+    if (h < 4) h = 4;
+    int bx = 66 + i * 16;
+    lcd.fillRoundRect(bx, 134 - h / 2, 8, h, 4, eyeCol);
   }
 }
 
@@ -328,8 +341,12 @@ static void aiPlayReplyPcm(const uint8_t *pcmData, size_t pcmLen) {
 }
 
 static void aiSendRecordedTurn() {
-  if (aiRecBytes < 8000) {
-    aiState = AI_LISTENING;
+  // Require at least ~200ms of real speech frames (12 x 16ms) so desk taps/coughs never hit the API
+  if (aiRecBytes < 12000 || aiTurnRmsCount < 12) {
+    aiPreRollPos   = 0;
+    aiPreRollFull  = false;
+    aiVoiceHits    = 0;
+    aiState        = AI_LISTENING;
     drawAiPage();
     return;
   }
@@ -452,9 +469,9 @@ static void serviceAiDeskCompanion() {
 
   if (aiState != AI_LISTENING && aiState != AI_RECORDING) return;
 
-  // Read 2KB stereo I2S DMA frame (512 samples = 32ms @ 16kHz)
-  static int16_t rawStereo[1024];
-  static int16_t monoChunk[512];
+  // Read 1KB stereo I2S DMA frame (256 samples = 16ms @ 16kHz) for snappy touch & swipe response!
+  static int16_t rawStereo[512];
+  static int16_t monoChunk[256];
   size_t got = audioI2s.readBytes(reinterpret_cast<char *>(rawStereo), sizeof(rawStereo));
   size_t frames = got / 4;
   if (frames == 0) return;
@@ -483,10 +500,10 @@ static void serviceAiDeskCompanion() {
   aiLiveRms = rms;
 
   float triggerThresh = max(aiNoiseFloor * 2.1f, 155.0f);
-  float silenceThresh = max(aiNoiseFloor * 1.45f, 115.0f);
+  float silenceThresh = max(aiNoiseFloor * 1.30f, 95.0f);
 
   if (aiState == AI_LISTENING) {
-    // Store in 0.4s pre-roll ring buffer so first syllable is never cut off
+    // Store in 0.6s pre-roll ring buffer so first syllable is never cut off
     size_t chunkBytes = frames * 2;
     for (size_t b = 0; b < chunkBytes; b++) {
       aiPreRollBuf[aiPreRollPos++] = reinterpret_cast<uint8_t *>(monoChunk)[b];
@@ -498,7 +515,7 @@ static void serviceAiDeskCompanion() {
 
     if (rms > triggerThresh) {
       aiVoiceHits++;
-      if (aiVoiceHits >= 2) {
+      if (aiVoiceHits >= 4) {  // 4 x 16ms = 64ms continuous voice -> lock on!
         // Speech detected! Copy pre-roll into WAV buffer and start recording!
         aiRecBytes = 0;
         if (aiPreRollFull) {
@@ -529,9 +546,9 @@ static void serviceAiDeskCompanion() {
       if (aiNoiseFloor > 420.0f) aiNoiseFloor = 420.0f;
     }
 
-    if (now - aiAnimMs >= 160) {
+    if (now - aiAnimMs >= 90) {
       aiAnimMs = now;
-      drawAiPage();
+      drawAiBarsFast(C_CYAN);
     }
   } else if (aiState == AI_RECORDING) {
     size_t chunkBytes = frames * 2;
@@ -544,12 +561,12 @@ static void serviceAiDeskCompanion() {
       aiTurnRmsSum += rms;
       aiTurnRmsCount++;
     }
-    if (now - aiAnimMs >= 120) {
+    if (now - aiAnimMs >= 80) {
       aiAnimMs = now;
-      drawAiPage();
+      drawAiBarsFast(C_OK);
     }
-    // Auto-send after 1.15s of silence (or at 7.5s max turn length)
-    if ((aiRecBytes >= 16000 && (now - aiLastSpeechMs >= 1150)) ||
+    // Natural 1.75s end-of-turn silence wait (or up to 30s full spoken paragraph!)
+    if ((aiRecBytes >= 16000 && (now - aiLastSpeechMs >= 1750)) ||
         aiRecBytes >= AI_MAX_PCM_BYTES - 2048) {
       aiSendRecordedTurn();
     }
