@@ -33,7 +33,9 @@ static uint8_t      *aiWavBuf       = nullptr;
 static size_t        aiRecBytes     = 0;
 static uint8_t      *aiRxBuf        = nullptr;
 
-static float         aiNoiseFloor   = 240.0f;
+static float         aiNoiseFloor   = 90.0f;
+static float         aiVadHpPrevIn  = 0.0f;
+static float         aiVadHpPrevOut = 0.0f;
 static uint16_t      aiLiveRms      = 0;
 static uint64_t      aiTurnRmsSum   = 0;
 static uint32_t      aiTurnRmsCount = 0;
@@ -194,9 +196,9 @@ static bool aiConnectWifi() {
   // Adaptive speaker volume: quiet/far mic input -> louder reply; close/loud mic input -> gentler reply
   uint32_t avgRms = (aiTurnRmsCount > 0)
                         ? static_cast<uint32_t>(aiTurnRmsSum / aiTurnRmsCount)
-                        : 850;
-  long clampedRms = constrain(static_cast<long>(avgRms), 320L, 1800L);
-  aiAutoVolPct = static_cast<uint8_t>(map(clampedRms, 320L, 1800L, 100L, 45L));
+                        : 700;
+  long clampedRms = constrain(static_cast<long>(avgRms), 220L, 1400L);
+  aiAutoVolPct = static_cast<uint8_t>(map(clampedRms, 220L, 1400L, 100L, 45L));
   Serial.printf("[AI] Turn avgRMS=%lu -> AutoVol=%u%%\n",
                 static_cast<unsigned long>(avgRms), aiAutoVolPct);
 
@@ -284,11 +286,13 @@ static void startAiChat() {
     return;
   }
   setAiFarFieldMic(true);  // +33dB far-field dual-mic pickup!
-  aiPreRollPos  = 0;
-  aiPreRollFull = false;
-  aiVoiceHits   = 0;
-  aiNoiseFloor  = 240.0f;
-  aiState       = AI_LISTENING;
+  aiPreRollPos   = 0;
+  aiPreRollFull  = false;
+  aiVoiceHits    = 0;
+  aiNoiseFloor   = 90.0f;
+  aiVadHpPrevIn  = 0.0f;
+  aiVadHpPrevOut = 0.0f;
+  aiState        = AI_LISTENING;
   aiNextBlinkMs = millis() + 2800;
   drawAiPage();
 }
@@ -326,9 +330,9 @@ static void aiSendRecordedTurn() {
   // Adaptive speaker volume: quiet/far mic input -> louder reply; close/loud mic input -> gentler reply
   uint32_t avgRms = (aiTurnRmsCount > 0)
                         ? static_cast<uint32_t>(aiTurnRmsSum / aiTurnRmsCount)
-                        : 850;
-  long clampedRms = constrain(static_cast<long>(avgRms), 320L, 1800L);
-  aiAutoVolPct = static_cast<uint8_t>(map(clampedRms, 320L, 1800L, 100L, 45L));
+                        : 700;
+  long clampedRms = constrain(static_cast<long>(avgRms), 220L, 1400L);
+  aiAutoVolPct = static_cast<uint8_t>(map(clampedRms, 220L, 1400L, 100L, 45L));
   Serial.printf("[AI] Turn avgRMS=%lu -> AutoVol=%u%%\n",
                 static_cast<unsigned long>(avgRms), aiAutoVolPct);
 
@@ -399,12 +403,15 @@ static void aiSendRecordedTurn() {
     delay(1600);
   }
 
-  // Continuous Hands-Free Loop: immediately go back to LISTENING!
+  // Continuous Hands-Free Loop: immediately go back to LISTENING with clean noise floor!
   if (aiState != AI_IDLE) {
-    aiPreRollPos  = 0;
-    aiPreRollFull = false;
-    aiVoiceHits   = 0;
-    aiState       = AI_LISTENING;
+    aiPreRollPos   = 0;
+    aiPreRollFull  = false;
+    aiVoiceHits    = 0;
+    if (aiNoiseFloor > 120.0f) aiNoiseFloor = 120.0f;
+    aiVadHpPrevIn  = 0.0f;
+    aiVadHpPrevOut = 0.0f;
+    aiState        = AI_LISTENING;
     drawAiPage();
   }
 }
@@ -442,17 +449,23 @@ static void serviceAiDeskCompanion() {
     sum += s;
   }
   int32_t dc = static_cast<int32_t>(sum / static_cast<int64_t>(frames));
-  uint64_t sqSum = 0;
+  // 1st-order high-pass filter (~380Hz @ 16kHz) for VAD energy only: strips AC/PC fan hum
+  // so vocal speech stands out sharply above steady room noise!
+  double sqSum = 0.0;
   for (size_t i = 0; i < frames; i++) {
     int32_t v = static_cast<int32_t>(monoChunk[i]) - dc;
     monoChunk[i] = static_cast<int16_t>(max<int32_t>(-32767, min<int32_t>(32767, v)));
-    sqSum += static_cast<uint64_t>(v * v);
+    float fv = static_cast<float>(monoChunk[i]);
+    float hp = 0.85f * (aiVadHpPrevOut + fv - aiVadHpPrevIn);
+    aiVadHpPrevIn  = fv;
+    aiVadHpPrevOut = hp;
+    sqSum += static_cast<double>(hp) * static_cast<double>(hp);
   }
-  uint16_t rms = static_cast<uint16_t>(sqrtf(static_cast<float>(sqSum) / static_cast<float>(frames)));
+  uint16_t rms = static_cast<uint16_t>(sqrt(sqSum / static_cast<double>(frames)));
   aiLiveRms = rms;
 
-  float triggerThresh = max(aiNoiseFloor * 2.5f, 360.0f);
-  float silenceThresh = max(aiNoiseFloor * 1.7f, 290.0f);
+  float triggerThresh = max(aiNoiseFloor * 2.1f, 155.0f);
+  float silenceThresh = max(aiNoiseFloor * 1.45f, 115.0f);
 
   if (aiState == AI_LISTENING) {
     // Store in 0.4s pre-roll ring buffer so first syllable is never cut off
@@ -487,10 +500,15 @@ static void serviceAiDeskCompanion() {
       }
     } else {
       aiVoiceHits = 0;
-      // Adapt room noise floor slowly to AC/PC fan hum
-      aiNoiseFloor = aiNoiseFloor * 0.94f + static_cast<float>(rms) * 0.06f;
-      if (aiNoiseFloor < 110.0f) aiNoiseFloor = 110.0f;
-      if (aiNoiseFloor > 1600.0f) aiNoiseFloor = 1600.0f;
+      // Asymmetric anti-runaway noise floor: drops fast when quiet, rises very slowly on steady noise
+      if (static_cast<float>(rms) < aiNoiseFloor) {
+        aiNoiseFloor = aiNoiseFloor * 0.85f + static_cast<float>(rms) * 0.15f;
+      } else {
+        float capped = min<float>(static_cast<float>(rms), aiNoiseFloor * 1.35f);
+        aiNoiseFloor = aiNoiseFloor * 0.985f + capped * 0.015f;
+      }
+      if (aiNoiseFloor < 35.0f) aiNoiseFloor = 35.0f;
+      if (aiNoiseFloor > 420.0f) aiNoiseFloor = 420.0f;
     }
 
     if (now - aiAnimMs >= 160) {
