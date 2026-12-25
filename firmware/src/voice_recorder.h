@@ -40,8 +40,8 @@ static void applySpeakerVolume(uint8_t pct) {
   if (!audioReady) return;
   if (pct < 20) pct = 20;
   if (pct > 100) pct = 100;
-  // ES8311 DAC_REG32: 0x70 (~20%) .. 0xF0 (100% clean max without distortion)
-  uint8_t regVal = static_cast<uint8_t>(map(pct, 20, 100, 0x70, 0xF0));
+  // ES8311 DAC_REG32: 0x80 (~20%) .. 0xFF (100% full hardware DAC max!)
+  uint8_t regVal = static_cast<uint8_t>(map(pct, 20, 100, 0x80, 0xFF));
   codecWriteReg(ES8311_ADDR, 0x32, regVal);
 }
 
@@ -66,7 +66,7 @@ static void initEs8311Speaker() {
   codecWriteReg(ES8311_ADDR, 0x13, 0x10);  // Enable speaker output
   codecWriteReg(ES8311_ADDR, 0x1C, 0x6A);  // Clean DC-block HPF
   codecWriteReg(ES8311_ADDR, 0x31, 0x00);  // Unmute DAC
-  codecWriteReg(ES8311_ADDR, 0x32, static_cast<uint8_t>(map(spkVolumePct, 20, 100, 0x70, 0xF0)));
+  codecWriteReg(ES8311_ADDR, 0x32, static_cast<uint8_t>(map(spkVolumePct, 20, 100, 0x80, 0xFF)));
   codecWriteReg(ES8311_ADDR, 0x37, 0x08);  // DAC ramp
 }
 
@@ -253,8 +253,13 @@ static void playLastVoiceMemo() {
     size_t n = f.read(reinterpret_cast<uint8_t *>(monoBuf), sizeof(monoBuf));
     size_t samples = n / 2;
     for (size_t i = 0; i < samples; i++) {
-      stereoBuf[i * 2]     = monoBuf[i];
-      stereoBuf[i * 2 + 1] = monoBuf[i];
+      // 3.5x digital gain boost with clean clamp to +/-32000 for loud voice playback
+      int32_t boosted = (static_cast<int32_t>(monoBuf[i]) * 7) / 2;
+      if (boosted > 32000) boosted = 32000;
+      else if (boosted < -32000) boosted = -32000;
+      int16_t s = static_cast<int16_t>(boosted);
+      stereoBuf[i * 2]     = s;
+      stereoBuf[i * 2 + 1] = s;
     }
     audioI2s.write(reinterpret_cast<uint8_t *>(stereoBuf), samples * 4);
   }
@@ -275,7 +280,7 @@ static void playSosSirenBurst() {
     float step = 2.0f * 3.1415926f * freq / 16000.0f;
     for (int blk = 0; blk < 60; blk++) {
       for (int i = 0; i < 128; i++) {
-        int16_t s = static_cast<int16_t>(sinf(phase) * 26000.0f);
+        int16_t s = static_cast<int16_t>(sinf(phase) * 31500.0f);
         buf[i * 2] = s;
         buf[i * 2 + 1] = s;
         phase += step;
