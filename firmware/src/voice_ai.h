@@ -20,7 +20,7 @@ enum AiState : uint8_t {
   AI_SPEAKING  = 4
 };
 
-static constexpr size_t AI_PREROLL_BYTES = 12800;   // 0.4s @ 16kHz mono 16-bit
+static constexpr size_t AI_PREROLL_BYTES = 19200;   // 0.6s @ 16kHz mono 16-bit (never clips 1st word)
 static constexpr size_t AI_MAX_PCM_BYTES = 240000;  // 7.5s max spoken turn
 static constexpr size_t AI_MAX_RX_BYTES  = 520000;  // ~16s Neural TTS reply PCM
 
@@ -48,8 +48,8 @@ static String        aiLastReply    = "Tap START to wake me up!";
 
 static void setAiFarFieldMic(bool farField) {
   if (!audioReady) return;
-  // +33dB (0x1D) for across-the-room far-field AI pickup; +24dB (0x16) for close voice memos
-  uint8_t gainReg = farField ? 0x1D : 0x16;
+  // +27dB (0x18) clean headroom for AI (Azure dynaudnorm handles far-field boost); +24dB (0x16) for memos
+  uint8_t gainReg = farField ? 0x18 : 0x16;
   codecWriteReg(ES7210_ADDR, 0x43, gainReg);
   codecWriteReg(ES7210_ADDR, 0x44, gainReg);
 }
@@ -194,9 +194,9 @@ static bool aiConnectWifi() {
   // Adaptive speaker volume: quiet/far mic input -> louder reply; close/loud mic input -> gentler reply
   uint32_t avgRms = (aiTurnRmsCount > 0)
                         ? static_cast<uint32_t>(aiTurnRmsSum / aiTurnRmsCount)
-                        : 1000;
-  long clampedRms = constrain(static_cast<long>(avgRms), 450L, 2200L);
-  aiAutoVolPct = static_cast<uint8_t>(map(clampedRms, 450L, 2200L, 100L, 45L));
+                        : 850;
+  long clampedRms = constrain(static_cast<long>(avgRms), 320L, 1800L);
+  aiAutoVolPct = static_cast<uint8_t>(map(clampedRms, 320L, 1800L, 100L, 45L));
   Serial.printf("[AI] Turn avgRMS=%lu -> AutoVol=%u%%\n",
                 static_cast<unsigned long>(avgRms), aiAutoVolPct);
 
@@ -326,9 +326,9 @@ static void aiSendRecordedTurn() {
   // Adaptive speaker volume: quiet/far mic input -> louder reply; close/loud mic input -> gentler reply
   uint32_t avgRms = (aiTurnRmsCount > 0)
                         ? static_cast<uint32_t>(aiTurnRmsSum / aiTurnRmsCount)
-                        : 1000;
-  long clampedRms = constrain(static_cast<long>(avgRms), 450L, 2200L);
-  aiAutoVolPct = static_cast<uint8_t>(map(clampedRms, 450L, 2200L, 100L, 45L));
+                        : 850;
+  long clampedRms = constrain(static_cast<long>(avgRms), 320L, 1800L);
+  aiAutoVolPct = static_cast<uint8_t>(map(clampedRms, 320L, 1800L, 100L, 45L));
   Serial.printf("[AI] Turn avgRMS=%lu -> AutoVol=%u%%\n",
                 static_cast<unsigned long>(avgRms), aiAutoVolPct);
 

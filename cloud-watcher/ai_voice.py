@@ -21,8 +21,9 @@ from datetime import datetime, timedelta, timezone
 import edge_tts
 import requests
 
-GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash-lite").strip()
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash").strip()
 AI_USE_SEARCH = os.getenv("AI_USE_SEARCH", "0").strip().lower() in ("1", "true", "yes")
+GROQ_STT_MODEL = os.getenv("GROQ_STT_MODEL", "whisper-large-v3-turbo").strip()
 TTS_VOICE = os.getenv("AI_TTS_VOICE", "en-US-AndrewMultilingualNeural").strip()
 MAX_TURNS = 10
 SESSION_TTL_SECONDS = 1800  # Auto-reset conversation after 30 min idle
@@ -168,32 +169,64 @@ def reset_chat() -> None:
     _LAST_TURN_TS = 0.0
 
 
-def normalize_far_field_wav(wav_bytes: bytes) -> bytes:
-    """Strip DC offset and normalize quiet far-field mic audio to ~80% peak."""
+def enhance_mic_wav(wav_bytes: bytes) -> bytes:
+    """Denoise and dynamically level far-field mic WAV via ffmpeg before STT/Gemini."""
     try:
-        with wave.open(io.BytesIO(wav_bytes), "rb") as wf:
-            params = wf.getparams()
-            raw = wf.readframes(wf.getnframes())
-        if len(raw) < 64 or params.sampwidth != 2:
-            return wav_bytes
-        samples = array.array("h")
-        samples.frombytes(raw)
-        n = len(samples)
-        if n == 0:
-            return wav_bytes
-        mean = sum(samples) // n
-        peak = max(abs(s - mean) for s in samples)
-        if peak < 40:
-            return wav_bytes
-        gain = min(14.0, 26000.0 / peak)
-        out = array.array("h", (max(-32767, min(32767, int((s - mean) * gain))) for s in samples))
-        buf = io.BytesIO()
-        with wave.open(buf, "wb") as wf_out:
-            wf_out.setparams(params)
-            wf_out.writeframes(out.tobytes())
-        return buf.getvalue()
+        proc = subprocess.run(
+            [
+                "ffmpeg",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-f",
+                "wav",
+                "-i",
+                "pipe:0",
+                "-af",
+                "highpass=f=120,lowpass=f=7200,afftdn=nf=-25,dynaudnorm=f=150:g=15:p=0.9",
+                "-ar",
+                "16000",
+                "-ac",
+                "1",
+                "-f",
+                "wav",
+                "pipe:1",
+            ],
+            input=wav_bytes,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=10,
+            check=False,
+        )
+        if proc.returncode == 0 and len(proc.stdout) > 44:
+            return proc.stdout
     except Exception:
-        return wav_bytes
+        pass
+    return wav_bytes
+
+
+def _transcribe_groq_whisper(wav_bytes: bytes) -> str:
+    """Optional ultra-accurate STT via Groq Whisper (used automatically if GROQ_API_KEY is set)."""
+    groq_key = os.getenv("GROQ_API_KEY", "").strip()
+    if not groq_key:
+        return ""
+    try:
+        r = requests.post(
+            "https://api.groq.com/openai/v1/audio/transcriptions",
+            headers={"Authorization": f"Bearer {groq_key}"},
+            files={"file": ("turn.wav", wav_bytes, "audio/wav")},
+            data={"model": GROQ_STT_MODEL, "response_format": "json"},
+            timeout=12,
+        )
+        if r.status_code == 200:
+            text = (r.json().get("text") or "").strip()
+            if text:
+                return text
+        else:
+            print(f"  [AI-VOICE] Groq Whisper HTTP {r.status_code}: {r.text[:120]}")
+    except Exception as exc:
+        print(f"  [AI-VOICE] Groq Whisper fallback: {exc}")
+    return ""
 
 
 def _call_gemini_audio(wav_bytes: bytes, latest_loc: dict | None = None) -> str:
@@ -207,18 +240,22 @@ def _call_gemini_audio(wav_bytes: bytes, latest_loc: dict | None = None) -> str:
         _HISTORY = []
     _LAST_TURN_TS = now
 
-    norm_wav = normalize_far_field_wav(wav_bytes)
-    b64_audio = base64.b64encode(norm_wav).decode("ascii")
+    clean_wav = enhance_mic_wav(wav_bytes)
+    transcript = _transcribe_groq_whisper(clean_wav)
 
-    user_turn = {
-        "role": "user",
-        "parts": [
-            {"inline_data": {"mime_type": "audio/wav", "data": b64_audio}},
-            {"text": "Respond naturally to what I just said."},
-        ],
-    }
+    if transcript:
+        user_turn = {"role": "user", "parts": [{"text": transcript}]}
+    else:
+        b64_audio = base64.b64encode(clean_wav).decode("ascii")
+        user_turn = {
+            "role": "user",
+            "parts": [
+                {"inline_data": {"mime_type": "audio/wav", "data": b64_audio}},
+                {"text": "Respond naturally to what I just said."},
+            ],
+        }
 
-    # Keep only text-only past turns in memory + current audio turn to stay fast & light
+    # Keep only text-only past turns in memory + current turn to stay fast & light
     contents = list(_HISTORY[-(MAX_TURNS * 2) :]) + [user_turn]
 
     live_ctx = _get_live_context(latest_loc)
@@ -234,7 +271,7 @@ def _call_gemini_audio(wav_bytes: bytes, latest_loc: dict | None = None) -> str:
         payload["tools"] = [{"google_search": {}}]
 
     # Try primary model first, then fall back cleanly on rate-limit / overload
-    candidate_models = list(dict.fromkeys([GEMINI_MODEL, "gemini-2.5-flash-lite", "gemini-2.5-flash"]))
+    candidate_models = list(dict.fromkeys([GEMINI_MODEL, "gemini-2.5-flash", "gemini-2.5-flash-lite"]))
     resp = None
     last_err = ""
     for model_name in candidate_models:
@@ -264,11 +301,13 @@ def _call_gemini_audio(wav_bytes: bytes, latest_loc: dict | None = None) -> str:
     # Clean stray markdown just in case
     reply_text = reply_text.replace("**", "").replace("*", "").replace("#", "").strip()
 
-    # Store compact text turn in conversation history
-    _HISTORY.append({"role": "user", "parts": [{"text": "(spoken voice turn)"}]})
+    # Store compact text turn in conversation history (uses exact Groq transcript when available!)
+    _HISTORY.append({"role": "user", "parts": [{"text": transcript or "(spoken voice turn)"}]})
     _HISTORY.append({"role": "model", "parts": [{"text": reply_text}]})
     if len(_HISTORY) > MAX_TURNS * 2:
         _HISTORY = _HISTORY[-(MAX_TURNS * 2) :]
+    if transcript:
+        print(f"  [AI-VOICE] Groq STT: {transcript[:80]!r}")
     return reply_text
 
 
