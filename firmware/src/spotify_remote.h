@@ -161,6 +161,7 @@ static bool spConnectWifi() {
   }
 #endif
   spWifiReady = false;
+  logEvent("[SPOTIFY] ERR Wi-Fi connect failed");
   return false;
 }
 
@@ -185,7 +186,9 @@ static bool spRefreshAccessToken(bool force = false) {
   http.end();
 
   if (code != 200) {
-    Serial.printf("[SPOTIFY] Token refresh HTTP %d: %s\n", code, payload.c_str());
+    char sErr[64];
+    snprintf(sErr, sizeof(sErr), "[SPOTIFY] ERR Token refresh HTTP %d", code);
+    logEvent(sErr);
     return false;
   }
 
@@ -238,7 +241,11 @@ static int spApiRequest(const char *method, const String &path, const String &bo
       return spApiRequest(method, path, body, outPayload, false);
     }
   }
-  if (isWrite) {
+  if (code < 0 || code >= 400) {
+    char apiErr[80];
+    snprintf(apiErr, sizeof(apiErr), "[SPOTIFY] ERR %s %.32s -> HTTP %d", method, path.c_str(), code);
+    logEvent(apiErr);
+  } else if (isWrite) {
     Serial.printf("[SPOTIFY] %s %s -> HTTP %d\n", method, path.c_str(), code);
   }
   return code;

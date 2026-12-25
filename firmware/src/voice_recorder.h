@@ -108,7 +108,7 @@ static bool ensureAudioInit() {
 
   audioI2s.setPins(PIN_I2S_BCLK, PIN_I2S_WS, PIN_I2S_DOUT, PIN_I2S_DIN, PIN_I2S_MCLK);
   if (!audioI2s.begin(I2S_MODE_STD, 16000, I2S_DATA_BIT_WIDTH_16BIT, I2S_SLOT_MODE_STEREO)) {
-    Serial.println("[AUDIO] I2S begin failed!");
+    logEvent("[AUDIO] ERR I2S begin failed");
     return false;
   }
   initEs8311Speaker();
@@ -173,6 +173,7 @@ static void startVoiceRecording() {
   }
   voiceFile = SD_MMC.open(path, FILE_WRITE);
   if (!voiceFile) {
+    logEvent(("[VOICE] ERR SD open failed: " + String(path)).c_str());
     voiceStatusMsg = "SD write error";
     return;
   }
@@ -270,6 +271,7 @@ static void playLastVoiceMemo() {
 
 static void playSosSirenBurst() {
   if (!ensureAudioInit()) return;
+  logEvent("[AUDIO] SOS Siren burst triggered");
   codecWriteReg(ES8311_ADDR, 0x32, 0xCA);  // Emergency siren gets extra +5.5dB punch!
   digitalWrite(PIN_PA_CTRL, HIGH);
   delay(15);

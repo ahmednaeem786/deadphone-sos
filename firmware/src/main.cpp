@@ -1359,6 +1359,22 @@ static void initSdLogger() {
   }
 }
 
+static const char *resetReasonStr(esp_reset_reason_t r) {
+  switch (r) {
+    case ESP_RST_POWERON:   return "POWERON";
+    case ESP_RST_EXT:       return "EXT_PIN";
+    case ESP_RST_SW:        return "SW_RESET";
+    case ESP_RST_PANIC:     return "PANIC_CRASH";
+    case ESP_RST_INT_WDT:   return "INT_WDT";
+    case ESP_RST_TASK_WDT:  return "TASK_WDT";
+    case ESP_RST_WDT:       return "OTHER_WDT";
+    case ESP_RST_DEEPSLEEP: return "DEEPSLEEP";
+    case ESP_RST_BROWNOUT:  return "BROWNOUT";
+    case ESP_RST_USB:       return "USB_RESET";
+    default:                return "UNKNOWN";
+  }
+}
+
 static void logEvent(const char *msg) {
   Serial.println(msg);
   int pct = readBatteryPercent();
@@ -1795,11 +1811,17 @@ void setup() {
 
   LittleFS.begin(true);
   initSdLogger();
+  char bootMsg[128];
+  snprintf(bootMsg, sizeof(bootMsg),
+           "[BOOT] reason=%s heap=%luKB psram=%luKB touch=%s",
+           resetReasonStr(esp_reset_reason()),
+           static_cast<unsigned long>(ESP.getFreeHeap() / 1024),
+           static_cast<unsigned long>(ESP.getFreePsram() / 1024),
+           tpErr == 0 ? "OK" : "ERR");
   if (esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_EXT0) {
     logEvent("[WAKE] Resumed from 5% Clock-Reserve Deep Sleep (RTC preserved)");
-  } else {
-    logEvent("[BOOT] deadphone-sos v2 started (Dual Google+Apple BLE)");
   }
+  logEvent(bootMsg);
 
   BLE.begin("");
   delay(200);
@@ -1913,14 +1935,16 @@ void loop() {
     serviceAiDeskCompanion();
   }
 
-  // Periodic battery heartbeat log every 10 minutes
+  // Periodic battery + memory health heartbeat log every 10 minutes
   static unsigned long lastLogBeat = 0;
   if (millis() - lastLogBeat >= 600000) {
     lastLogBeat = millis();
-    if (currentMode == MODE_SOS) logEvent("[ALIVE] SOS broadcasting");
-    else if (currentMode == MODE_OK) logEvent("[ALIVE] OK broadcasting");
-    else if (currentMode == MODE_TAG) logEvent("[ALIVE] TAG keychain tracking");
-    else logEvent("[ALIVE] IDLE / paused");
+    char beatMsg[80];
+    snprintf(beatMsg, sizeof(beatMsg), "[ALIVE] mode=%s heap=%luKB psram=%luKB",
+             modeNameStr(currentMode),
+             static_cast<unsigned long>(ESP.getFreeHeap() / 1024),
+             static_cast<unsigned long>(ESP.getFreePsram() / 1024));
+    logEvent(beatMsg);
   }
 
   // 2. Refresh top header battery & charging trend every 15s (+ 5% Clock-Reserve Deep Sleep)
@@ -2058,6 +2082,7 @@ void loop() {
               pinLen = 0;
               pinEntry[0] = '\0';
               totpUnlocked = true;
+              logEvent("[2FA] PIN unlocked");
               tileIndex = 7;
               currentPage = PAGE_TOTP;
               if (time(nullptr) < 1700000000) {
@@ -2066,6 +2091,7 @@ void loop() {
               lastTotpDraw = millis();
               drawTotpPage();
             } else {
+              logEvent("[2FA] Wrong PIN attempt");
               pinErrorFlash = true;
               pinLen = 0;
               pinEntry[0] = '\0';
@@ -2163,6 +2189,7 @@ void loop() {
             if (nowUtc >= 1700000000) {
               uint32_t code = computeTotp(TOTP_ACCOUNTS[totpIdx].base32Secret, nowUtc);
               typeTotpOverUsb(code);
+              logEvent(("[2FA] USB HID typed: " + String(TOTP_ACCOUNTS[totpIdx].name)).c_str());
               tft.fillRoundRect(12, 68, 216, 80, 12, C_OK_DIM);
               tft.drawRoundRect(12, 68, 216, 80, 12, C_OK);
               drawCenteredText("TYPED OVER USB!", 120, 114, &FreeSansBold9pt7b, C_OK);
@@ -2226,12 +2253,13 @@ void loop() {
     if (okHoldStart == 0) { okHoldStart = millis(); okLongFired = false; }
     else if (!okLongFired && millis() - okHoldStart >= 600) {
       okLongFired = true;
-      Serial.println("[BTN] OK (held 600ms)");
+      logEvent("[BTN] Left held 600ms -> OK");
       setMode(MODE_OK, false);
     }
   } else if (okHoldStart != 0) {
     if (!okLongFired && millis() - okHoldStart >= 40) {
       if (!screenOn) {
+        logEvent("[BTN] Left wake");
         currentPage = slideLockEnabled ? PAGE_LOCK : TILE_PAGES[tileIndex];
         setScreen(true);
         drawCurrentTile();
@@ -2247,12 +2275,13 @@ void loop() {
     if (sosHoldStart == 0) { sosHoldStart = millis(); sosLongFired = false; }
     else if (!sosLongFired && millis() - sosHoldStart >= 600) {
       sosLongFired = true;
-      Serial.println("[BTN] SOS (held 600ms)");
+      logEvent("[BTN] Right held 600ms -> SOS");
       setMode(MODE_SOS, true);
     }
   } else if (sosHoldStart != 0) {
     if (!sosLongFired && millis() - sosHoldStart >= 40) {
       if (!screenOn) {
+        logEvent("[BTN] Right wake");
         currentPage = slideLockEnabled ? PAGE_LOCK : TILE_PAGES[tileIndex];
         setScreen(true);
         drawCurrentTile();
@@ -2268,7 +2297,7 @@ void loop() {
     if (pwrPressStart == 0) {
       pwrPressStart = millis();
     } else if (millis() - pwrPressStart >= 3000) {
-      Serial.println("[BTN] Powering off...");
+      logEvent("[BTN] Power held 3s -> POWERING OFF");
       tft.fillScreen(C_BG);
       drawCenteredText("POWERING OFF", 120, 126, &FreeSansBold12pt7b, C_WHITE);
       flushDisplay();

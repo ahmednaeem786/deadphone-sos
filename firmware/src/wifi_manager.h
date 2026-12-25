@@ -164,6 +164,7 @@ static bool connectAndTestWifi(const String &ssid, const String &pass) {
     drawWifiToast("WI-FI SAVED & OK!", ip.c_str(), C_OK);
     delay(1100);
   } else {
+    logEvent(("[WIFI] ERR Connect failed: " + ssid).c_str());
     drawWifiToast("CONNECT FAILED", "Check password / 2.4G", C_SOS);
     delay(1200);
   }

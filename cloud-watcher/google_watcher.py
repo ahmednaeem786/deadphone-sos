@@ -20,6 +20,8 @@ import base64
 import hashlib
 import hmac
 import json
+import logging
+from logging.handlers import RotatingFileHandler
 import os
 import smtplib
 import ssl
@@ -106,8 +108,47 @@ TRACKERS = [
 
 STATE_PATH = REPO_ROOT / os.getenv("GOOGLE_STATE_FILE", "keys/google_state.json")
 HISTORY_PATH = REPO_ROOT / os.getenv("LOCATION_HISTORY_FILE", "keys/location_history.json")
+AZURE_LOG_PATH = REPO_ROOT / os.getenv("AZURE_LOG_FILE", "keys/azure_events.log")
 MAP_TOKEN = os.getenv("MAP_TOKEN", "").strip()
 _HISTORY_LOCK = threading.Lock()
+
+
+def _install_persistent_log() -> None:
+    """Tee stdout/stderr with UTC timestamps into a persistent 25 MB rotating log file."""
+    AZURE_LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
+    logger = logging.getLogger("deadphone_azure")
+    logger.setLevel(logging.INFO)
+    if not logger.handlers:
+        handler = RotatingFileHandler(
+            str(AZURE_LOG_PATH), maxBytes=5 * 1024 * 1024, backupCount=5, encoding="utf-8"
+        )
+        handler.setFormatter(logging.Formatter("%(asctime)sZ %(message)s", "%Y-%m-%dT%H:%M:%S"))
+        logging.Formatter.converter = time.gmtime
+        logger.addHandler(handler)
+
+    class _TeeStream:
+        def __init__(self, orig, prefix: str = "") -> None:
+            self._orig = orig
+            self._prefix = prefix
+            self._buf = ""
+
+        def write(self, data: str) -> int:
+            if self._orig:
+                self._orig.write(data)
+            self._buf += data
+            while "\n" in self._buf:
+                line, self._buf = self._buf.split("\n", 1)
+                stripped = line.rstrip("\r")
+                if stripped:
+                    logger.info("%s%s", self._prefix, stripped)
+            return len(data)
+
+        def flush(self) -> None:
+            if self._orig:
+                self._orig.flush()
+
+    sys.stdout = _TeeStream(sys.stdout)
+    sys.stderr = _TeeStream(sys.stderr, "[STDERR] ")
 
 
 def load_history() -> list[dict]:
@@ -573,6 +614,49 @@ def start_health_server(port: int) -> None:
                 self._send_bytes(200, "application/json", payload, True)
                 return
 
+            if path == "/api/logs":
+                if not self._check_token(query):
+                    self._send_bytes(403, "text/plain", b"Forbidden", True)
+                    return
+                try:
+                    n_lines = min(5000, max(20, int((query.get("lines") or ["400"])[0])))
+                except ValueError:
+                    n_lines = 400
+                text = ""
+                if AZURE_LOG_PATH.exists():
+                    all_lines = AZURE_LOG_PATH.read_text(encoding="utf-8", errors="replace").splitlines()
+                    text = "\n".join(all_lines[-n_lines:]) + "\n"
+                else:
+                    text = "(No Azure log entries yet)\n"
+                self._send_bytes(200, "text/plain; charset=utf-8", text.encode("utf-8"), True)
+                return
+
+            if path == "/logs" and MAP_TOKEN:
+                if not self._check_token(query):
+                    self._send_bytes(403, "text/plain; charset=utf-8", b"403 Forbidden\n", True)
+                    return
+                tok = (query.get("token") or [""])[0]
+                html = (
+                    "<!doctype html><html><head><meta charset='utf-8'>"
+                    "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+                    "<title>deadphone-sos Azure Logs</title><style>"
+                    "body{margin:0;background:#090d16;color:#e2e8f0;font-family:ui-monospace,monospace}"
+                    ".top{position:sticky;top:0;background:#0f172a;padding:12px 16px;border-bottom:1px solid #1e293b;"
+                    "display:flex;justify-content:space-between;align-items:center;font-family:system-ui,sans-serif}"
+                    "a,button{background:#1d4ed8;color:#fff;border:0;border-radius:8px;padding:7px 12px;"
+                    "text-decoration:none;font-weight:700;font-size:13px;cursor:pointer;margin-left:8px}"
+                    "pre{margin:0;padding:14px;font-size:12px;line-height:1.45;white-space:pre-wrap;word-break:break-word}"
+                    "</style></head><body><div class='top'><b>DEADPHONE AZURE LOGS (25MB Rotating)</b>"
+                    f"<div><button onclick='load()'>Refresh</button>"
+                    f"<a href='/api/logs?token={tok}&lines=5000' download='azure_events.log'>Download</a></div></div>"
+                    "<pre id='out'>Loading...</pre><script>"
+                    f"async function load(){{const r=await fetch('/api/logs?token={tok}&lines=400');"
+                    "document.getElementById('out').textContent=await r.text();window.scrollTo(0,document.body.scrollHeight);}"
+                    "load();setInterval(load,10000);</script></body></html>"
+                )
+                self._send_bytes(200, "text/html; charset=utf-8", html.encode("utf-8"), True)
+                return
+
             if path == "/" and MAP_TOKEN:
                 if not self._check_token(query):
                     self._send_bytes(403, "text/plain; charset=utf-8", b"403 Forbidden (missing or invalid token)\n", True)
@@ -688,6 +772,7 @@ def poll_once() -> None:
 
 
 def main() -> None:
+    _install_persistent_log()
     parser = argparse.ArgumentParser(description="deadphone-sos Google Find Hub watcher.")
     parser.add_argument("--once", action="store_true", help="Poll once and exit.")
     args = parser.parse_args()

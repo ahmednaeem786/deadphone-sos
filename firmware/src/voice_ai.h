@@ -231,18 +231,22 @@ static bool aiConnectWifi() {
     while (WiFi.status() != WL_CONNECTED && millis() - t < 8000) delay(120);
     if (WiFi.status() == WL_CONNECTED) {
       aiWifiReady = true;
-      Serial.printf("[AI] Wi-Fi connected: %s\n", bestSsid.c_str());
+      logEvent(("[AI] Wi-Fi connected: " + bestSsid).c_str());
       if (time(nullptr) < 1700000000) {
         configTime(0, 0, "pool.ntp.org", "time.google.com");
       }
       return true;
     }
+    logEvent(("[AI] ERR Wi-Fi timeout: " + bestSsid).c_str());
+  } else {
+    logEvent("[AI] ERR No saved Wi-Fi found");
   }
   aiWifiReady = false;
   return false;
 }
 
 static void stopAiChat() {
+  if (aiState != AI_IDLE) logEvent("[AI] Session ended");
   aiState = AI_IDLE;
   setAiFarFieldMic(false);
   digitalWrite(PIN_PA_CTRL, LOW);
@@ -274,6 +278,7 @@ static void startAiChat() {
     return;
   }
   if (!ensureAiBuffers() || !ensureAudioInit()) {
+    logEvent("[AI] ERR Audio/PSRAM init failed");
     aiLastReply = "Audio/PSRAM init error";
     aiState = AI_IDLE;
     drawAiPage();
@@ -285,6 +290,7 @@ static void startAiChat() {
     drawAiPage();
     return;
   }
+  logEvent("[AI] Session started");
   setAiFarFieldMic(true);  // +33dB far-field dual-mic pickup!
   aiPreRollPos   = 0;
   aiPreRollFull  = false;
@@ -343,10 +349,12 @@ static void aiSendRecordedTurn() {
   writeAiWavHeader(aiWavBuf, static_cast<uint32_t>(aiRecBytes));
   size_t totalWavLen = 44 + aiRecBytes;
 
+  unsigned long reqStartMs = millis();
   HTTPClient http;
   http.setTimeout(28000);
   String url = String(AI_SERVER_URL) + "/ai_chat?token=" + String(AI_API_TOKEN);
   if (!http.begin(url)) {
+    logEvent("[AI] ERR Server connect failed");
     aiLastReply = "Server connect failed";
     aiState = AI_SPEAKING;
     drawAiPage();
@@ -385,6 +393,11 @@ static void aiSendRecordedTurn() {
         aiLastReply.reserve(textLen + 1);
         for (uint32_t i = 0; i < textLen; i++) aiLastReply += static_cast<char>(aiRxBuf[4 + i]);
       }
+      char turnLog[96];
+      snprintf(turnLog, sizeof(turnLog), "[AI] Turn OK ms=%lu rms=%lu vol=%u%% pcm=%uKB",
+               millis() - reqStartMs, static_cast<unsigned long>(avgRms), aiAutoVolPct,
+               static_cast<unsigned>((got - (4 + textLen)) / 1024));
+      logEvent(turnLog);
       aiState = AI_SPEAKING;
       drawAiPage();
       aiPlayReplyPcm(aiRxBuf + 4 + textLen, got - (4 + textLen));
@@ -392,11 +405,16 @@ static void aiSendRecordedTurn() {
       delay(350);
       static char drain[1024];
       for (int d = 0; d < 4; d++) audioI2s.readBytes(drain, sizeof(drain));
+    } else {
+      logEvent("[AI] ERR Empty HTTP 200 payload");
     }
   } else {
     String err = http.getString();
     http.end();
-    Serial.printf("[AI] HTTP %d: %s\n", code, err.c_str());
+    char errLog[96];
+    snprintf(errLog, sizeof(errLog), "[AI] ERR HTTP %d ms=%lu: %.40s",
+             code, millis() - reqStartMs, err.c_str());
+    logEvent(errLog);
     aiLastReply = "AI Error HTTP " + String(code);
     aiState = AI_SPEAKING;
     drawAiPage();
