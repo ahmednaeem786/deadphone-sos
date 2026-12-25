@@ -422,7 +422,7 @@ static void drawSpotifyPage() {
 
     tft.fillRoundRect(20, 158, 200, 56, 26, C_SPOTIFY);
     drawCenteredText("CONNECT SPOTIFY", 120, 192, &FreeSansBold9pt7b, C_BG);
-    drawTileDots(1, C_SPOTIFY);
+    drawTileDots(2, C_SPOTIFY);
     flushDisplay();
     return;
   }
@@ -498,7 +498,7 @@ static void drawSpotifyPage() {
     tft.fillRoundRect(124, 195, 106, 30, 15, C_CARD);
     tft.drawRoundRect(124, 195, 106, 30, 15, C_CYAN_DIM);
     drawCenteredText("DEVICES", 177, 215, &FreeSansBold9pt7b, C_CYAN);
-    drawTileDots(1, C_SPOTIFY);
+    drawTileDots(2, C_SPOTIFY);
   } else if (spView == SP_DEVICES) {
     drawCenteredText("SPOTIFY DEVICES", 120, 50, &FreeSansBold9pt7b, C_CYAN);
     if (spDeviceCount == 0) {

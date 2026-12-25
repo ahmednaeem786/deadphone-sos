@@ -307,7 +307,7 @@ static void drawVoicePage() {
     tft.fillRoundRect(20, 184, 200, 40, 20, C_SOS_DIM);
     tft.drawRoundRect(20, 184, 200, 40, 20, C_SOS);
     drawCenteredText("STOP FILE SERVER", 120, 210, &FreeSansBold9pt7b, C_WHITE);
-    drawTileDots(2, C_GOOGLE);
+    drawTileDots(3, C_GOOGLE);
     flushDisplay();
     return;
   }
@@ -355,7 +355,7 @@ static void drawVoicePage() {
   tft.fillRoundRect(162, 183, 68, 42, 18, C_GOOGLE);
   drawCenteredText("FILES", 196, 210, &FreeSansBold9pt7b, C_WHITE);
 
-  drawTileDots(2, C_SOS);
+  drawTileDots(3, C_SOS);
   flushDisplay();
 }
 

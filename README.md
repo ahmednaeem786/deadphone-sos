@@ -52,7 +52,11 @@ When your phone dies or has no service, turn on the box, tap **`OK`** or **`SOS`
     - **Now Playing:** Live track title, artist, progress bar, active device name, `<<` / `PLAY-PAUSE` / `>>`, and `V-` / `V+` volume controls.
     - **Device Switcher (`DEV`):** Lists active Spotify Connect devices (phone, laptop, iPad) and transfers/starts playback with 1 tap.
     - **Library & Playlists (`LIB`):** Browse **Liked Songs** or your **Playlists**, tap `PLAY ALL` or scroll and tap any individual track to start playing it straight on your phone or laptop. OAuth credentials stored locally in gitignored `keys/spotify_secrets.h` (generated via `python tools/spotify_auth.py`).
-  - **Pocket Offline Voice Recorder + Loud SOS Siren + Wireless SD File Browser (`ES7210` + `ES8311` + `DEADPHONE-FILES`, Tile 3):**
+  - **Always-On Desk Companion Continuous Voice AI (`Gemini 2.5 Flash` + Google Search + Microsoft Neural TTS, Tile 2):**
+    - Expressive animated One UI glowing eyes that blink and react live to your voice; **auto-sleep & auto-lock pause automatically** while on the AI Tile (resuming immediately when you switch to any other tile!).
+    - **Across-the-room far-field dual-mic pickup:** Boosts `ES7210` to `+33 dB` with dual-mic summing, **adaptive room noise-floor VAD** (auto-calibrates to AC/PC fan hum), and a **0.4s PSRAM pre-roll ring buffer** so the first syllable is never cut off.
+    - Hands-free continuous conversation loop: speak naturally → auto-sends on silence to your private Azure VM (`/ai_chat`) → displays the reply + speaks it out loud via `edge-tts` Neural Voice → automatically listens for your next sentence!
+  - **Pocket Offline Voice Recorder + Loud SOS Siren + Wireless SD File Browser (`ES7210` + `ES8311` + `DEADPHONE-FILES`, Tile 4):**
     - 1-tap **`RECORD MEMO`** streams 16 kHz 16-bit dual-mic mono `.wav` voice memos via a 16 KB PSRAM buffer (zero dropped samples!) directly to `/voice/rec_XXX.wav` on your 32 GB MicroSD card, with **`PLAY`** speaker playback and a loud **`SIREN`** emergency burst.
     - 1-tap **`FILES`** spins up **`DEADPHONE-FILES`** (`192.168.4.1`) so you can play `.wav` recordings in your browser, download `/deadphone_log.csv` or voice memos, or delete files wirelessly from any phone, iPad, or laptop.
   - **USB-C 2FA Auto-Typer + PC Macro Pad (`USBHIDKeyboard` + `USBHIDConsumerControl`, Tile 4 & Tile 7):**
@@ -115,6 +119,8 @@ deadphone-sos/
 │   ├── src/usb_hid_tools.h        # Composite USB-C HID Keyboard (2FA Auto-Typer) & PC Macro Pad
 │   ├── src/sd_file_server.h       # Wireless SD Card File Browser (DEADPHONE-FILES @ 192.168.4.1)
 │   ├── src/voice_recorder.h       # ES7210 dual-mic WAV recorder (16KB PSRAM buffer) + ES8311 playback & siren
+│   ├── src/voice_ai.h             # Always-on Desk Companion continuous hands-free Voice AI (far-field VAD)
+│   ├── ai_secrets.example.h       # Template for optional keys/ai_secrets.h (Azure VM AI endpoint & token)
 │   ├── wifi_secrets.example.h     # Template for optional keys/wifi_secrets.h
 │   ├── ice_secrets.example.h      # Template for optional keys/ice_secrets.h (personal ICE card)
 │   ├── totp_secrets.example.h     # Template for optional keys/totp_secrets.h (2FA PIN & Base32 keys)
@@ -123,7 +129,8 @@ deadphone-sos/
 │   ├── sync_time.py               # 1-second USB UTC clock sync for offline 2FA / TOTP
 │   └── spotify_auth.py            # One-time local Spotify OAuth helper -> keys/spotify_secrets.h
 ├── cloud-watcher/
-│   ├── google_watcher.py          # Google Find Hub -> Gmail SMTP watcher (6h persisted key refresh)
+│   ├── google_watcher.py          # Google Find Hub + Apple Find My + Live Map + /ai_chat HTTP server
+│   ├── ai_voice.py                # Gemini 2.5 Flash + Google Search + edge-tts 16kHz PCM voice backend
 │   ├── watcher.py                 # Apple Find My (FindMy.py) -> Gmail SMTP watcher + --login / --test-email
 │   ├── omni_watcher.py            # Unified Google + Apple watcher
 │   ├── generate_keys.py           # OpenHaystack / FindMy.py OK & SOS key generator

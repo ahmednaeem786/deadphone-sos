@@ -1,0 +1,514 @@
+#pragma once
+// Continuous Hands-Free Desk Companion Voice AI (Gemini 2.5 Flash + Google Search + Neural TTS)
+// Always-On Desk Mode while on Tile 2 (auto-sleep/lock paused; resumes immediately on any other tile!)
+// Far-field ES7210 dual-mic (+33dB) + Adaptive Room Noise Floor VAD + 0.4s Pre-Roll PSRAM Ring Buffer
+
+#if __has_include("ai_secrets.h")
+  #include "ai_secrets.h"
+  #define HAS_AI_SECRETS 1
+#else
+  #define HAS_AI_SECRETS 0
+  #define AI_SERVER_URL ""
+  #define AI_API_TOKEN  ""
+#endif
+
+enum AiState : uint8_t {
+  AI_IDLE      = 0,
+  AI_LISTENING = 1,
+  AI_RECORDING = 2,
+  AI_THINKING  = 3,
+  AI_SPEAKING  = 4
+};
+
+static constexpr size_t AI_PREROLL_BYTES = 12800;   // 0.4s @ 16kHz mono 16-bit
+static constexpr size_t AI_MAX_PCM_BYTES = 240000;  // 7.5s max spoken turn
+static constexpr size_t AI_MAX_RX_BYTES  = 520000;  // ~16s Neural TTS reply PCM
+
+static AiState       aiState        = AI_IDLE;
+static bool          aiWifiReady    = false;
+static uint8_t      *aiPreRollBuf   = nullptr;
+static size_t        aiPreRollPos   = 0;
+static bool          aiPreRollFull  = false;
+static uint8_t      *aiWavBuf       = nullptr;
+static size_t        aiRecBytes     = 0;
+static uint8_t      *aiRxBuf        = nullptr;
+
+static float         aiNoiseFloor   = 240.0f;
+static uint16_t      aiLiveRms      = 0;
+static uint8_t       aiVoiceHits    = 0;
+static unsigned long aiLastSpeechMs = 0;
+static unsigned long aiAnimMs       = 0;
+static unsigned long aiNextBlinkMs  = 0;
+static bool          aiBlinking     = false;
+static uint8_t       aiThinkFrame   = 0;
+static String        aiLastReply    = "Tap START to wake me up!";
+
+static void setAiFarFieldMic(bool farField) {
+  if (!audioReady) return;
+  // +33dB (0x1D) for across-the-room far-field AI pickup; +24dB (0x16) for close voice memos
+  uint8_t gainReg = farField ? 0x1D : 0x16;
+  codecWriteReg(ES7210_ADDR, 0x43, gainReg);
+  codecWriteReg(ES7210_ADDR, 0x44, gainReg);
+}
+
+static bool ensureAiBuffers() {
+  if (!aiPreRollBuf) aiPreRollBuf = static_cast<uint8_t *>(ps_malloc(AI_PREROLL_BYTES));
+  if (!aiWavBuf)     aiWavBuf     = static_cast<uint8_t *>(ps_malloc(44 + AI_MAX_PCM_BYTES));
+  if (!aiRxBuf)      aiRxBuf      = static_cast<uint8_t *>(ps_malloc(AI_MAX_RX_BYTES));
+  return (aiPreRollBuf && aiWavBuf && aiRxBuf);
+}
+
+static void writeAiWavHeader(uint8_t *hdr, uint32_t dataSize) {
+  uint32_t fileSize = dataSize + 36;
+  uint32_t sampleRate = 16000;
+  uint16_t channels = 1;
+  uint16_t bits = 16;
+  uint32_t byteRate = sampleRate * 2;
+  uint16_t blockAlign = 2;
+  uint32_t fmtSize = 16;
+  uint16_t pcmFmt = 1;
+  memcpy(hdr + 0,  "RIFF", 4);
+  memcpy(hdr + 4,  &fileSize, 4);
+  memcpy(hdr + 8,  "WAVE", 4);
+  memcpy(hdr + 12, "fmt ", 4);
+  memcpy(hdr + 16, &fmtSize, 4);
+  memcpy(hdr + 20, &pcmFmt, 2);
+  memcpy(hdr + 22, &channels, 2);
+  memcpy(hdr + 24, &sampleRate, 4);
+  memcpy(hdr + 28, &byteRate, 4);
+  memcpy(hdr + 32, &blockAlign, 2);
+  memcpy(hdr + 34, &bits, 2);
+  memcpy(hdr + 36, "data", 4);
+  memcpy(hdr + 40, &dataSize, 4);
+}
+
+static void drawAiWrappedText(const String &txt, int x, int y, int maxCharsPerLine, int maxLines, uint16_t col) {
+  tft.setFont(nullptr);
+  tft.setTextSize(1);
+  tft.setTextColor(col);
+  int line = 0;
+  int pos = 0;
+  int len = txt.length();
+  while (pos < len && line < maxLines) {
+    while (pos < len && txt[pos] == ' ') pos++;
+    if (pos >= len) break;
+    int end = pos + maxCharsPerLine;
+    if (end >= len) {
+      end = len;
+    } else {
+      int sp = txt.lastIndexOf(' ', end);
+      if (sp > pos) end = sp;
+    }
+    tft.setCursor(x, y + line * 13);
+    tft.print(txt.substring(pos, end));
+    pos = end;
+    line++;
+  }
+}
+
+static void drawAiFace(uint16_t eyeCol, int eyeH, int lookX = 0, bool showBars = false) {
+  // Cute expressive One UI glowing rounded eyes centered at y = 84
+  int ey = 84 - eyeH / 2;
+  tft.fillRoundRect(62 + lookX,  ey, 42, eyeH, eyeH / 2, eyeCol);
+  tft.fillRoundRect(136 + lookX, ey, 42, eyeH, eyeH / 2, eyeCol);
+  if (eyeH >= 20) {
+    // Subtle glossy eye highlight
+    tft.fillCircle(74 + lookX,  ey + 9, 4, C_WHITE);
+    tft.fillCircle(148 + lookX, ey + 9, 4, C_WHITE);
+  }
+  if (showBars) {
+    int level = map(min<int>(aiLiveRms, 3500), 100, 3500, 4, 24);
+    for (int i = 0; i < 7; i++) {
+      int h = level - abs(i - 3) * 4;
+      if (h < 4) h = 4;
+      int bx = 66 + i * 16;
+      tft.fillRoundRect(bx, 134 - h / 2, 8, h, 4, eyeCol);
+    }
+  }
+}
+
+static void drawAiPage() {
+  tft.fillScreen(C_BG);
+  drawStatusHeader();
+
+  if (aiState == AI_IDLE) {
+    // Expressive Always-On Desk Companion Face!
+    drawAiFace(C_CYAN, aiBlinking ? 6 : 38, 0, false);
+    drawCenteredText("GEMINI DESK AI", 120, 132, &FreeSansBold9pt7b, C_WHITE);
+    drawCenteredText("Always-on · Hands-free", 120, 150, &FreeSans9pt7b, C_TEXT_DIM);
+
+    tft.fillRoundRect(20, 162, 200, 56, 26, C_GOOGLE);
+    drawCenteredText("START AI CHAT", 120, 196, &FreeSansBold9pt7b, C_WHITE);
+    drawTileDots(1, C_CYAN);
+    flushDisplay();
+    return;
+  }
+
+  if (aiState == AI_LISTENING) {
+    drawAiFace(C_CYAN, aiBlinking ? 6 : 38, 0, true);
+    drawCenteredText("LISTENING...", 120, 166, &FreeSansBold9pt7b, C_CYAN);
+  } else if (aiState == AI_RECORDING) {
+    drawAiFace(C_OK, 42, 0, true);
+    drawCenteredText("HEARING YOU...", 120, 166, &FreeSansBold9pt7b, C_OK);
+  } else if (aiState == AI_THINKING) {
+    static const int lx[4] = { -8, 0, 8, 0 };
+    drawAiFace(C_GOOGLE, 32, lx[aiThinkFrame % 4], false);
+    drawCenteredText("THINKING...", 120, 152, &FreeSansBold9pt7b, C_GOOGLE);
+    drawCenteredText("Gemini + Search", 120, 170, &FreeSans9pt7b, C_TEXT_DIM);
+  } else if (aiState == AI_SPEAKING) {
+    // Mini glowing eyes strip + readable word-wrapped reply card!
+    tft.fillRoundRect(82,  36, 24, 14, 7, C_OK);
+    tft.fillRoundRect(134, 36, 24, 14, 7, C_OK);
+    tft.fillRoundRect(10, 56, 220, 122, 16, C_CARD);
+    drawAiWrappedText(aiLastReply, 18, 66, 33, 8, C_WHITE);
+  }
+
+  // Bottom 2 One UI Pills while active: [ NEW ] | [ END ] (y = 184..224)
+  tft.fillRoundRect(10, 184, 106, 40, 20, C_CARD);
+  tft.drawRoundRect(10, 184, 106, 40, 20, C_CYAN_DIM);
+  drawCenteredText("NEW", 63, 210, &FreeSansBold9pt7b, C_CYAN);
+
+  tft.fillRoundRect(124, 184, 106, 40, 20, C_SOS_DIM);
+  tft.drawRoundRect(124, 184, 106, 40, 20, C_SOS);
+  drawCenteredText("END", 177, 210, &FreeSansBold9pt7b, C_WHITE);
+
+  drawTileDots(1, C_CYAN);
+  flushDisplay();
+}
+
+static bool aiConnectWifi() {
+  if (WiFi.status() == WL_CONNECTED) {
+    aiWifiReady = true;
+    return true;
+  }
+  stopHelpAp();
+  stopWifiSetupAp();
+  stopSdFilesAp();
+
+  aiState = AI_THINKING;
+  aiLastReply = "Connecting Wi-Fi...";
+  drawAiPage();
+
+  WiFi.mode(WIFI_STA);
+  WiFi.disconnect(true);
+  delay(80);
+  int n = WiFi.scanNetworks(false, false);
+  String bestSsid = "";
+  String bestPass = "";
+  int bestRssi = -999;
+  for (int i = 0; i < n; i++) {
+    String scanned = WiFi.SSID(i);
+    String pass;
+    if (lookupSavedWifiPass(scanned, pass) && WiFi.RSSI(i) > bestRssi) {
+      bestRssi = WiFi.RSSI(i);
+      bestSsid = scanned;
+      bestPass = pass;
+    }
+  }
+  WiFi.scanDelete();
+
+  if (bestSsid.length() > 0) {
+    if (bestPass.length() > 0) WiFi.begin(bestSsid.c_str(), bestPass.c_str());
+    else WiFi.begin(bestSsid.c_str());
+    unsigned long t = millis();
+    while (WiFi.status() != WL_CONNECTED && millis() - t < 8000) delay(120);
+    if (WiFi.status() == WL_CONNECTED) {
+      aiWifiReady = true;
+      Serial.printf("[AI] Wi-Fi connected: %s\n", bestSsid.c_str());
+      if (time(nullptr) < 1700000000) {
+        configTime(0, 0, "pool.ntp.org", "time.google.com");
+      }
+      return true;
+    }
+  }
+  aiWifiReady = false;
+  return false;
+}
+
+static void stopAiChat() {
+  aiState = AI_IDLE;
+  setAiFarFieldMic(false);
+  digitalWrite(PIN_PA_CTRL, LOW);
+  if (aiWifiReady) {
+    WiFi.disconnect(true);
+    WiFi.mode(WIFI_OFF);
+    aiWifiReady = false;
+    Serial.println("[AI] Chat ended -> Wi-Fi OFF");
+  }
+}
+
+static void aiResetServerSession() {
+  if (!aiWifiReady) return;
+  HTTPClient http;
+  http.setTimeout(4000);
+  String url = String(AI_SERVER_URL) + "/ai_reset?token=" + String(AI_API_TOKEN);
+  if (http.begin(url)) {
+    http.POST("");
+    http.end();
+  }
+  aiLastReply = "New chat started!";
+}
+
+static void startAiChat() {
+  if (!HAS_AI_SECRETS || strlen(AI_SERVER_URL) == 0) {
+    aiLastReply = "Set keys/ai_secrets.h";
+    aiState = AI_IDLE;
+    drawAiPage();
+    return;
+  }
+  if (!ensureAiBuffers() || !ensureAudioInit()) {
+    aiLastReply = "Audio/PSRAM init error";
+    aiState = AI_IDLE;
+    drawAiPage();
+    return;
+  }
+  if (!aiConnectWifi()) {
+    aiLastReply = "No saved Wi-Fi found";
+    aiState = AI_IDLE;
+    drawAiPage();
+    return;
+  }
+  setAiFarFieldMic(true);  // +33dB far-field dual-mic pickup!
+  aiPreRollPos  = 0;
+  aiPreRollFull = false;
+  aiVoiceHits   = 0;
+  aiNoiseFloor  = 240.0f;
+  aiState       = AI_LISTENING;
+  aiNextBlinkMs = millis() + 2800;
+  drawAiPage();
+}
+
+static void aiPlayReplyPcm(const uint8_t *pcmData, size_t pcmLen) {
+  if (pcmLen == 0) return;
+  applySpeakerVolume(spkVolumePct);
+  digitalWrite(PIN_PA_CTRL, HIGH);
+  delay(20);
+
+  static int16_t stereoChunk[512];
+  size_t totalSamples = pcmLen / 2;
+  const int16_t *src = reinterpret_cast<const int16_t *>(pcmData);
+  size_t idx = 0;
+  while (idx < totalSamples) {
+    size_t n = min<size_t>(256, totalSamples - idx);
+    for (size_t i = 0; i < n; i++) {
+      // Gentle 1.35x clarity boost on Neural TTS
+      int32_t v = (static_cast<int32_t>(src[idx + i]) * 27) / 20;
+      if (v > 32000) v = 32000;
+      else if (v < -32000) v = -32000;
+      int16_t s = static_cast<int16_t>(v);
+      stereoChunk[i * 2]     = s;
+      stereoChunk[i * 2 + 1] = s;
+    }
+    audioI2s.write(reinterpret_cast<uint8_t *>(stereoChunk), n * 4);
+    idx += n;
+  }
+  digitalWrite(PIN_PA_CTRL, LOW);
+}
+
+static void aiSendRecordedTurn() {
+  if (aiRecBytes < 8000) {
+    aiState = AI_LISTENING;
+    drawAiPage();
+    return;
+  }
+  aiState = AI_THINKING;
+  aiThinkFrame = 0;
+  drawAiPage();
+
+  writeAiWavHeader(aiWavBuf, static_cast<uint32_t>(aiRecBytes));
+  size_t totalWavLen = 44 + aiRecBytes;
+
+  HTTPClient http;
+  http.setTimeout(28000);
+  String url = String(AI_SERVER_URL) + "/ai_chat?token=" + String(AI_API_TOKEN);
+  if (!http.begin(url)) {
+    aiLastReply = "Server connect failed";
+    aiState = AI_SPEAKING;
+    drawAiPage();
+    delay(1500);
+    aiState = AI_LISTENING;
+    drawAiPage();
+    return;
+  }
+  http.addHeader("Content-Type", "audio/wav");
+  int code = http.POST(aiWavBuf, totalWavLen);
+  if (code == 200) {
+    WiFiClient *stream = http.getStreamPtr();
+    int expected = http.getSize();
+    size_t got = 0;
+    unsigned long t0 = millis();
+    while (http.connected() && (expected < 0 || static_cast<int>(got) < expected) &&
+           got < AI_MAX_RX_BYTES && (millis() - t0 < 15000)) {
+      int avail = stream->available();
+      if (avail > 0) {
+        size_t toRead = min<size_t>(avail, AI_MAX_RX_BYTES - got);
+        int r = stream->readBytes(aiRxBuf + got, toRead);
+        if (r > 0) got += r;
+        t0 = millis();
+      } else {
+        delay(5);
+      }
+    }
+    http.end();
+
+    if (got >= 4) {
+      uint32_t textLen = 0;
+      memcpy(&textLen, aiRxBuf, 4);
+      if (textLen > 600 || 4 + textLen > got) textLen = 0;
+      aiLastReply = "";
+      if (textLen > 0) {
+        aiLastReply.reserve(textLen + 1);
+        for (uint32_t i = 0; i < textLen; i++) aiLastReply += static_cast<char>(aiRxBuf[4 + i]);
+      }
+      aiState = AI_SPEAKING;
+      drawAiPage();
+      aiPlayReplyPcm(aiRxBuf + 4 + textLen, got - (4 + textLen));
+      // 350ms echo guard + flush stale DMA mic audio before listening again!
+      delay(350);
+      static char drain[1024];
+      for (int d = 0; d < 4; d++) audioI2s.readBytes(drain, sizeof(drain));
+    }
+  } else {
+    String err = http.getString();
+    http.end();
+    Serial.printf("[AI] HTTP %d: %s\n", code, err.c_str());
+    aiLastReply = "AI Error HTTP " + String(code);
+    aiState = AI_SPEAKING;
+    drawAiPage();
+    delay(1600);
+  }
+
+  // Continuous Hands-Free Loop: immediately go back to LISTENING!
+  if (aiState != AI_IDLE) {
+    aiPreRollPos  = 0;
+    aiPreRollFull = false;
+    aiVoiceHits   = 0;
+    aiState       = AI_LISTENING;
+    drawAiPage();
+  }
+}
+
+static void serviceAiDeskCompanion() {
+  unsigned long now = millis();
+
+  // Gentle blinking animation even when IDLE on the AI Tile (Desk Piece!)
+  if (aiState == AI_IDLE || aiState == AI_LISTENING) {
+    if (!aiBlinking && now >= aiNextBlinkMs) {
+      aiBlinking = true;
+      aiNextBlinkMs = now + 130;
+      drawAiPage();
+    } else if (aiBlinking && now >= aiNextBlinkMs) {
+      aiBlinking = false;
+      aiNextBlinkMs = now + 3200;
+      drawAiPage();
+    }
+  }
+
+  if (aiState != AI_LISTENING && aiState != AI_RECORDING) return;
+
+  // Read 2KB stereo I2S DMA frame (512 samples = 32ms @ 16kHz)
+  static int16_t rawStereo[1024];
+  static int16_t monoChunk[512];
+  size_t got = audioI2s.readBytes(reinterpret_cast<char *>(rawStereo), sizeof(rawStereo));
+  size_t frames = got / 4;
+  if (frames == 0) return;
+
+  // Dual-mic summing (boosts far-field voice SNR!) + DC removal + RMS energy
+  int64_t sum = 0;
+  for (size_t i = 0; i < frames; i++) {
+    int32_t s = (static_cast<int32_t>(rawStereo[i * 2]) + static_cast<int32_t>(rawStereo[i * 2 + 1])) / 2;
+    monoChunk[i] = static_cast<int16_t>(s);
+    sum += s;
+  }
+  int32_t dc = static_cast<int32_t>(sum / static_cast<int64_t>(frames));
+  uint64_t sqSum = 0;
+  for (size_t i = 0; i < frames; i++) {
+    int32_t v = static_cast<int32_t>(monoChunk[i]) - dc;
+    monoChunk[i] = static_cast<int16_t>(max<int32_t>(-32767, min<int32_t>(32767, v)));
+    sqSum += static_cast<uint64_t>(v * v);
+  }
+  uint16_t rms = static_cast<uint16_t>(sqrtf(static_cast<float>(sqSum) / static_cast<float>(frames)));
+  aiLiveRms = rms;
+
+  float triggerThresh = max(aiNoiseFloor * 2.5f, 360.0f);
+  float silenceThresh = max(aiNoiseFloor * 1.7f, 290.0f);
+
+  if (aiState == AI_LISTENING) {
+    // Store in 0.4s pre-roll ring buffer so first syllable is never cut off
+    size_t chunkBytes = frames * 2;
+    for (size_t b = 0; b < chunkBytes; b++) {
+      aiPreRollBuf[aiPreRollPos++] = reinterpret_cast<uint8_t *>(monoChunk)[b];
+      if (aiPreRollPos >= AI_PREROLL_BYTES) {
+        aiPreRollPos = 0;
+        aiPreRollFull = true;
+      }
+    }
+
+    if (rms > triggerThresh) {
+      aiVoiceHits++;
+      if (aiVoiceHits >= 2) {
+        // Speech detected! Copy pre-roll into WAV buffer and start recording!
+        aiRecBytes = 0;
+        if (aiPreRollFull) {
+          size_t tail = AI_PREROLL_BYTES - aiPreRollPos;
+          memcpy(aiWavBuf + 44, aiPreRollBuf + aiPreRollPos, tail);
+          memcpy(aiWavBuf + 44 + tail, aiPreRollBuf, aiPreRollPos);
+          aiRecBytes = AI_PREROLL_BYTES;
+        } else if (aiPreRollPos > 0) {
+          memcpy(aiWavBuf + 44, aiPreRollBuf, aiPreRollPos);
+          aiRecBytes = aiPreRollPos;
+        }
+        aiLastSpeechMs = now;
+        aiState = AI_RECORDING;
+        drawAiPage();
+      }
+    } else {
+      aiVoiceHits = 0;
+      // Adapt room noise floor slowly to AC/PC fan hum
+      aiNoiseFloor = aiNoiseFloor * 0.94f + static_cast<float>(rms) * 0.06f;
+      if (aiNoiseFloor < 110.0f) aiNoiseFloor = 110.0f;
+      if (aiNoiseFloor > 1600.0f) aiNoiseFloor = 1600.0f;
+    }
+
+    if (now - aiAnimMs >= 160) {
+      aiAnimMs = now;
+      drawAiPage();
+    }
+  } else if (aiState == AI_RECORDING) {
+    size_t chunkBytes = frames * 2;
+    if (aiRecBytes + chunkBytes <= AI_MAX_PCM_BYTES) {
+      memcpy(aiWavBuf + 44 + aiRecBytes, monoChunk, chunkBytes);
+      aiRecBytes += chunkBytes;
+    }
+    if (rms > silenceThresh) {
+      aiLastSpeechMs = now;
+    }
+    if (now - aiAnimMs >= 120) {
+      aiAnimMs = now;
+      drawAiPage();
+    }
+    // Auto-send after 1.15s of silence (or at 7.5s max turn length)
+    if ((aiRecBytes >= 16000 && (now - aiLastSpeechMs >= 1150)) ||
+        aiRecBytes >= AI_MAX_PCM_BYTES - 2048) {
+      aiSendRecordedTurn();
+    }
+  }
+}
+
+static void handleAiTouch(int16_t tx, int16_t ty) {
+  if (aiState == AI_IDLE) {
+    if (ty >= 152 && ty <= 224) {
+      startAiChat();
+    }
+    return;
+  }
+  if (ty >= 180) {
+    if (tx < 120) {
+      aiResetServerSession();
+      drawAiPage();
+    } else {
+      stopAiChat();
+      drawAiPage();
+    }
+  }
+}

@@ -33,6 +33,11 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 import requests
+try:
+    import ai_voice
+except Exception:
+    ai_voice = None
+
 from dotenv import load_dotenv
 
 try:
@@ -581,6 +586,39 @@ def start_health_server(port: int) -> None:
         def do_HEAD(self) -> None:  # noqa: N802
             payload = json.dumps({"status": "ok", **_HEALTH_STATE}).encode("utf-8")
             self._send_bytes(200, "application/json", payload, False)
+
+        def do_POST(self) -> None:  # noqa: N802
+            parsed = urlparse(self.path)
+            path = parsed.path
+            query = parse_qs(parsed.query)
+            if not self._check_token(query):
+                self._send_bytes(403, "text/plain", b"Forbidden", True)
+                return
+
+            if path == "/ai_reset":
+                if ai_voice is not None:
+                    ai_voice.reset_chat()
+                self._send_bytes(200, "text/plain", b"OK", True)
+                return
+
+            if path == "/ai_chat":
+                if ai_voice is None:
+                    self._send_bytes(503, "text/plain", b"ai_voice module unavailable", True)
+                    return
+                try:
+                    length = int(self.headers.get("Content-Length", "0"))
+                    wav_bytes = self.rfile.read(length) if length > 0 else b""
+                    if len(wav_bytes) < 100:
+                        self._send_bytes(400, "text/plain", b"Audio too short", True)
+                        return
+                    envelope = ai_voice.handle_voice_turn(wav_bytes)
+                    self._send_bytes(200, "application/octet-stream", envelope, True)
+                except Exception as exc:
+                    print(f"  [AI-VOICE] Error: {exc}")
+                    self._send_bytes(500, "text/plain", str(exc).encode("utf-8"), True)
+                return
+
+            self._send_bytes(404, "text/plain", b"Not found", True)
 
         def log_message(self, format: str, *args) -> None:  # noqa: A002
             return

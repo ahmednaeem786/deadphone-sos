@@ -71,7 +71,7 @@ static void drawMacrosPage() {
   tft.drawRoundRect(124, 190, 106, 34, 17, C_BORDER);
   drawCenteredText("VOL +", 177, 213, &FreeSansBold9pt7b, C_WHITE);
 
-  drawTileDots(3, C_GOOGLE);
+  drawTileDots(4, C_GOOGLE);
   flushDisplay();
 }
 

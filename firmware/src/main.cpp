@@ -137,7 +137,8 @@ enum UiPage : uint8_t {
   PAGE_SPOTIFY = 7,
   PAGE_WIFI = 8,
   PAGE_VOICE = 9,
-  PAGE_MACROS = 10
+  PAGE_MACROS = 10,
+  PAGE_AI = 11
 };
 
 static BeaconMode  currentMode   = MODE_OK;
@@ -156,10 +157,10 @@ static bool          pinErrorFlash   = false;
 static size_t        totpIdx         = 0;
 static bool          totpUnlocked    = false;
 static unsigned long lastTotpDraw    = 0;
-static int           tileIndex       = 0;  // 0=Beacon, 1=Spotify, 2=Voice, 3=Macros, 4=ICE, 5=Radar, 6=2FA, 7=Settings
-static constexpr int TILE_COUNT      = 8;
+static int           tileIndex       = 0;  // 0=Beacon, 1=AI, 2=Spotify, 3=Voice, 4=Macros, 5=ICE, 6=Radar, 7=2FA, 8=Settings
+static constexpr int TILE_COUNT      = 9;
 static const UiPage  TILE_PAGES[TILE_COUNT] = {
-  PAGE_BEACON, PAGE_SPOTIFY, PAGE_VOICE, PAGE_MACROS, PAGE_ICE, PAGE_RADAR, PAGE_TOTP, PAGE_SETTINGS
+  PAGE_BEACON, PAGE_AI, PAGE_SPOTIFY, PAGE_VOICE, PAGE_MACROS, PAGE_ICE, PAGE_RADAR, PAGE_TOTP, PAGE_SETTINGS
 };
 static bool        screenOn    = true;
 static unsigned long lastUiTouch     = 0;
@@ -428,10 +429,10 @@ static void drawRadioIcon(int cx, int cy, BeaconMode mode, uint16_t col) {
 }
 
 static void drawTileDots(int activeIdx, uint16_t activeCol) {
-  // Galaxy Watch-style bottom page indicator (8 tiles, centered at y = 233)
-  int startX = 64;
+  // Galaxy Watch-style bottom page indicator (9 tiles, centered at y = 233)
+  int startX = 60;
   for (int i = 0; i < TILE_COUNT; i++) {
-    int cx = startX + i * 16;
+    int cx = startX + i * 15;
     if (i == activeIdx) {
       tft.fillRoundRect(cx - 5, 231, 11, 5, 2, activeCol);
     } else {
@@ -816,7 +817,7 @@ static void drawIcePage() {
     tft.fillRoundRect(124, 186, 106, 38, 18, helpApActive ? C_SOS : C_CARD);
     tft.drawRoundRect(124, 186, 106, 38, 18, helpApActive ? C_WHITE : C_IDLE_DIM);
     drawCenteredText(helpApActive ? "AP: ON" : "HELP AP", 177, 211, &FreeSansBold9pt7b, helpApActive ? C_WHITE : C_IDLE);
-    drawTileDots(4, C_SOS);
+    drawTileDots(5, C_SOS);
   }
   flushDisplay();
 }
@@ -879,7 +880,7 @@ static void drawRadarPage(bool scanning) {
   // Full-width BIG One UI Pill [ RESCAN RF ] button (216x40px, r = 20)
   tft.fillRoundRect(12, 184, 216, 40, 20, C_GOOGLE);
   drawCenteredText("RESCAN RF", 120, 210, &FreeSansBold9pt7b, C_WHITE);
-  drawTileDots(5, C_CYAN);
+  drawTileDots(6, C_CYAN);
   flushDisplay();
 }
 
@@ -930,7 +931,7 @@ static void drawSettingsPage() {
   tft.fillRoundRect(10, 172, 220, 50, 22, C_GOOGLE);
   drawCenteredText("WI-FI NETWORKS", 120, 203, &FreeSansBold9pt7b, C_WHITE);
 
-  drawTileDots(7, C_GOOGLE);
+  drawTileDots(8, C_GOOGLE);
   flushDisplay();
 }
 
@@ -1054,7 +1055,7 @@ static void drawTotpPage() {
 
     tft.fillRoundRect(20, 158, 200, 56, 26, C_OK);
     drawCenteredText("UNLOCK 2FA", 120, 192, &FreeSansBold9pt7b, C_BG);
-    drawTileDots(6, C_OK);
+    drawTileDots(7, C_OK);
     flushDisplay();
     return;
   }
@@ -1117,7 +1118,7 @@ static void drawTotpPage() {
   tft.fillRoundRect(124, 184, 106, 40, 20, C_CARD);
   tft.drawRoundRect(124, 184, 106, 40, 20, C_CYAN_DIM);
   drawCenteredText("NEXT", 177, 210, &FreeSansBold9pt7b, C_CYAN);
-  drawTileDots(6, C_OK);
+  drawTileDots(7, C_OK);
   flushDisplay();
 }
 
@@ -1444,9 +1445,11 @@ static void dumpSdLog() {
 #include "usb_hid_tools.h"
 #include "sd_file_server.h"
 #include "voice_recorder.h"
+#include "voice_ai.h"
 
 static void drawCurrentTile() {
   if (currentPage == PAGE_BEACON)        drawUi();
+  else if (currentPage == PAGE_AI)       drawAiPage();
   else if (currentPage == PAGE_SPOTIFY)  drawSpotifyPage();
   else if (currentPage == PAGE_VOICE)    drawVoicePage();
   else if (currentPage == PAGE_MACROS)   drawMacrosPage();
@@ -1496,6 +1499,7 @@ static void animateTileSlide(int dir) {
 }
 
 static void switchTile(int delta) {
+  if (currentPage == PAGE_AI) stopAiChat();
   if (currentPage == PAGE_SPOTIFY) closeSpotifyRemote();
   if (currentPage == PAGE_VOICE && voiceRecActive) stopVoiceRecording();
   if (currentPage == PAGE_VOICE && sdFilesApActive) stopSdFilesAp();
@@ -1904,6 +1908,11 @@ void loop() {
     }
   }
 
+  // 1e. Always-On Desk Companion AI Chat (blinking eyes + adaptive far-field VAD loop)
+  if (screenOn && currentPage == PAGE_AI) {
+    serviceAiDeskCompanion();
+  }
+
   // Periodic battery heartbeat log every 10 minutes
   static unsigned long lastLogBeat = 0;
   if (millis() - lastLogBeat >= 600000) {
@@ -1964,11 +1973,12 @@ void loop() {
     flushDisplay();
   }
 
-  // 3. Auto-dim screen (locks automatically when sleeping if slideLockEnabled)
+  // 3. Auto-dim screen (PAUSED on PAGE_AI so it acts as an Always-On Desk Companion!)
   unsigned long timeout = (currentPage == PAGE_BEACON || currentPage == PAGE_LOCK)
                               ? screenTimeoutMs
                               : ((currentPage == PAGE_SPOTIFY || currentPage == PAGE_WIFI) ? 90000UL : RADAR_TIMEOUT_MS);
-  if (screenOn && (millis() - lastUiTouch >= timeout) && !voiceRecActive && !sdFilesApActive) {
+  if (screenOn && (millis() - lastUiTouch >= timeout) &&
+      currentPage != PAGE_AI && !voiceRecActive && !sdFilesApActive) {
     if (currentPage == PAGE_SPOTIFY) closeSpotifyRemote();
     if (currentPage == PAGE_WIFI) stopWifiSetupAp();
     totpUnlocked = false;
@@ -2034,7 +2044,7 @@ void loop() {
         } else if (idx == 11) {
           pinLen = 0;
           pinEntry[0] = '\0';
-          tileIndex = 6;
+          tileIndex = 7;
           currentPage = PAGE_TOTP;
           drawTotpPage();
         } else {
@@ -2048,7 +2058,7 @@ void loop() {
               pinLen = 0;
               pinEntry[0] = '\0';
               totpUnlocked = true;
-              tileIndex = 6;
+              tileIndex = 7;
               currentPage = PAGE_TOTP;
               if (time(nullptr) < 1700000000) {
                 syncTimeViaWifiNtp();
@@ -2111,6 +2121,8 @@ void loop() {
             if (tapX < 120) { Serial.println("[TOUCH] IDLE"); setMode(MODE_IDLE, false); }
             else            { Serial.println("[TOUCH] SOS");  setMode(MODE_SOS, true); }
           }
+        } else if (currentPage == PAGE_AI) {
+          handleAiTouch(tapX, tapY);
         } else if (currentPage == PAGE_SPOTIFY) {
           handleSpotifyTouch(tapX, tapY);
         } else if (currentPage == PAGE_VOICE) {
@@ -2192,7 +2204,7 @@ void loop() {
           }
         } else if (currentPage == PAGE_WIFI) {
           if (handleWifiTouch(tapX, tapY)) {
-            tileIndex = 7;
+            tileIndex = 8;
             currentPage = PAGE_SETTINGS;
             drawSettingsPage();
           }
@@ -2269,6 +2281,7 @@ void loop() {
   } else if (pwrPressStart != 0) {
     if (millis() - pwrPressStart > 50 && millis() - pwrPressStart < 1500) {
       if (screenOn) {
+        if (currentPage == PAGE_AI) stopAiChat();
         if (currentPage == PAGE_SPOTIFY) closeSpotifyRemote();
         totpUnlocked = false;
         currentPage = slideLockEnabled ? PAGE_LOCK : PAGE_BEACON;
@@ -2282,5 +2295,7 @@ void loop() {
     pwrPressStart = 0;
   }
 
-  if (!voiceRecActive) delay(20);
+  if (!voiceRecActive && !(currentPage == PAGE_AI && (aiState == AI_LISTENING || aiState == AI_RECORDING))) {
+    delay(20);
+  }
 }
