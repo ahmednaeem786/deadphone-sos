@@ -35,6 +35,9 @@ static uint8_t      *aiRxBuf        = nullptr;
 
 static float         aiNoiseFloor   = 240.0f;
 static uint16_t      aiLiveRms      = 0;
+static uint64_t      aiTurnRmsSum   = 0;
+static uint32_t      aiTurnRmsCount = 0;
+static uint8_t       aiAutoVolPct   = 70;
 static uint8_t       aiVoiceHits    = 0;
 static unsigned long aiLastSpeechMs = 0;
 static unsigned long aiAnimMs       = 0;
@@ -154,11 +157,14 @@ static void drawAiPage() {
     static const int lx[4] = { -8, 0, 8, 0 };
     drawAiFace(C_GOOGLE, 32, lx[aiThinkFrame % 4], false);
     drawCenteredText("THINKING...", 120, 152, &FreeSansBold9pt7b, C_GOOGLE);
-    drawCenteredText("Gemini + Search", 120, 170, &FreeSans9pt7b, C_TEXT_DIM);
+    drawCenteredText("Gemini 2.5 AI", 120, 170, &FreeSans9pt7b, C_TEXT_DIM);
   } else if (aiState == AI_SPEAKING) {
-    // Mini glowing eyes strip + readable word-wrapped reply card!
-    tft.fillRoundRect(82,  36, 24, 14, 7, C_OK);
-    tft.fillRoundRect(134, 36, 24, 14, 7, C_OK);
+    // Mini glowing eyes strip + auto-volume badge + readable word-wrapped reply card!
+    tft.fillRoundRect(58,  36, 24, 14, 7, C_OK);
+    tft.fillRoundRect(158, 36, 24, 14, 7, C_OK);
+    char vTag[14];
+    snprintf(vTag, sizeof(vTag), "VOL %u%%", aiAutoVolPct);
+    drawCenteredText(vTag, 120, 48, &FreeSansBold9pt7b, C_CYAN);
     tft.fillRoundRect(10, 56, 220, 122, 16, C_CARD);
     drawAiWrappedText(aiLastReply, 18, 66, 33, 8, C_WHITE);
   }
@@ -184,6 +190,15 @@ static bool aiConnectWifi() {
   stopHelpAp();
   stopWifiSetupAp();
   stopSdFilesAp();
+
+  // Adaptive speaker volume: quiet/far mic input -> louder reply; close/loud mic input -> gentler reply
+  uint32_t avgRms = (aiTurnRmsCount > 0)
+                        ? static_cast<uint32_t>(aiTurnRmsSum / aiTurnRmsCount)
+                        : 1000;
+  long clampedRms = constrain(static_cast<long>(avgRms), 450L, 2200L);
+  aiAutoVolPct = static_cast<uint8_t>(map(clampedRms, 450L, 2200L, 100L, 45L));
+  Serial.printf("[AI] Turn avgRMS=%lu -> AutoVol=%u%%\n",
+                static_cast<unsigned long>(avgRms), aiAutoVolPct);
 
   aiState = AI_THINKING;
   aiLastReply = "Connecting Wi-Fi...";
@@ -280,7 +295,7 @@ static void startAiChat() {
 
 static void aiPlayReplyPcm(const uint8_t *pcmData, size_t pcmLen) {
   if (pcmLen == 0) return;
-  applySpeakerVolume(spkVolumePct);
+  applySpeakerVolume(aiAutoVolPct);
   digitalWrite(PIN_PA_CTRL, HIGH);
   delay(20);
 
@@ -291,11 +306,8 @@ static void aiPlayReplyPcm(const uint8_t *pcmData, size_t pcmLen) {
   while (idx < totalSamples) {
     size_t n = min<size_t>(256, totalSamples - idx);
     for (size_t i = 0; i < n; i++) {
-      // Gentle 1.35x clarity boost on Neural TTS
-      int32_t v = (static_cast<int32_t>(src[idx + i]) * 27) / 20;
-      if (v > 32000) v = 32000;
-      else if (v < -32000) v = -32000;
-      int16_t s = static_cast<int16_t>(v);
+      // Clean 1.0x unclipped Neural TTS playback (EQ + headroom already mastered on server)
+      int16_t s = src[idx + i];
       stereoChunk[i * 2]     = s;
       stereoChunk[i * 2 + 1] = s;
     }
@@ -311,6 +323,15 @@ static void aiSendRecordedTurn() {
     drawAiPage();
     return;
   }
+  // Adaptive speaker volume: quiet/far mic input -> louder reply; close/loud mic input -> gentler reply
+  uint32_t avgRms = (aiTurnRmsCount > 0)
+                        ? static_cast<uint32_t>(aiTurnRmsSum / aiTurnRmsCount)
+                        : 1000;
+  long clampedRms = constrain(static_cast<long>(avgRms), 450L, 2200L);
+  aiAutoVolPct = static_cast<uint8_t>(map(clampedRms, 450L, 2200L, 100L, 45L));
+  Serial.printf("[AI] Turn avgRMS=%lu -> AutoVol=%u%%\n",
+                static_cast<unsigned long>(avgRms), aiAutoVolPct);
+
   aiState = AI_THINKING;
   aiThinkFrame = 0;
   drawAiPage();
@@ -458,6 +479,8 @@ static void serviceAiDeskCompanion() {
           memcpy(aiWavBuf + 44, aiPreRollBuf, aiPreRollPos);
           aiRecBytes = aiPreRollPos;
         }
+        aiTurnRmsSum   = rms;
+        aiTurnRmsCount = 1;
         aiLastSpeechMs = now;
         aiState = AI_RECORDING;
         drawAiPage();
@@ -482,6 +505,8 @@ static void serviceAiDeskCompanion() {
     }
     if (rms > silenceThresh) {
       aiLastSpeechMs = now;
+      aiTurnRmsSum += rms;
+      aiTurnRmsCount++;
     }
     if (now - aiAnimMs >= 120) {
       aiAnimMs = now;

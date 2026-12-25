@@ -40,8 +40,8 @@ static void applySpeakerVolume(uint8_t pct) {
   if (!audioReady) return;
   if (pct < 20) pct = 20;
   if (pct > 100) pct = 100;
-  // ES8311 DAC_REG32: 0x80 (~20%) .. 0xFF (100% full hardware DAC max!)
-  uint8_t regVal = static_cast<uint8_t>(map(pct, 20, 100, 0x80, 0xFF));
+  // ES8311 DAC_REG32: 0xBF = 0dB clean unity! 0x84 (-29.5dB) .. 0xC4 (+2.5dB) prevents clipping!
+  uint8_t regVal = static_cast<uint8_t>(map(pct, 20, 100, 0x84, 0xC4));
   codecWriteReg(ES8311_ADDR, 0x32, regVal);
 }
 
@@ -66,7 +66,7 @@ static void initEs8311Speaker() {
   codecWriteReg(ES8311_ADDR, 0x13, 0x10);  // Enable speaker output
   codecWriteReg(ES8311_ADDR, 0x1C, 0x6A);  // Clean DC-block HPF
   codecWriteReg(ES8311_ADDR, 0x31, 0x00);  // Unmute DAC
-  codecWriteReg(ES8311_ADDR, 0x32, static_cast<uint8_t>(map(spkVolumePct, 20, 100, 0x80, 0xFF)));
+  codecWriteReg(ES8311_ADDR, 0x32, static_cast<uint8_t>(map(spkVolumePct, 20, 100, 0x84, 0xC4)));
   codecWriteReg(ES8311_ADDR, 0x37, 0x08);  // DAC ramp
 }
 
@@ -270,7 +270,7 @@ static void playLastVoiceMemo() {
 
 static void playSosSirenBurst() {
   if (!ensureAudioInit()) return;
-  applySpeakerVolume(100);  // Emergency siren always uses max 100% loudness!
+  codecWriteReg(ES8311_ADDR, 0x32, 0xCA);  // Emergency siren gets extra +5.5dB punch!
   digitalWrite(PIN_PA_CTRL, HIGH);
   delay(15);
   static int16_t buf[256];

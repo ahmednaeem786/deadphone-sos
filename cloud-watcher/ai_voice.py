@@ -20,7 +20,8 @@ import wave
 import edge_tts
 import requests
 
-GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash").strip()
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash-lite").strip()
+AI_USE_SEARCH = os.getenv("AI_USE_SEARCH", "0").strip().lower() in ("1", "true", "yes")
 TTS_VOICE = os.getenv("AI_TTS_VOICE", "en-US-AndrewMultilingualNeural").strip()
 MAX_TURNS = 10
 SESSION_TTL_SECONDS = 1800  # Auto-reset conversation after 30 min idle
@@ -96,22 +97,34 @@ def _call_gemini_audio(wav_bytes: bytes) -> str:
     # Keep only text-only past turns in memory + current audio turn to stay fast & light
     contents = list(_HISTORY[-(MAX_TURNS * 2) :]) + [user_turn]
 
-    url = (
-        f"https://generativelanguage.googleapis.com/v1beta/models/"
-        f"{GEMINI_MODEL}:generateContent?key={api_key}"
-    )
     payload = {
         "system_instruction": {"parts": [{"text": SYSTEM_PROMPT}]},
         "contents": contents,
-        "tools": [{"google_search": {}}],
         "generationConfig": {
             "temperature": 0.7,
             "maxOutputTokens": 180,
         },
     }
-    resp = requests.post(url, json=payload, timeout=25)
-    if resp.status_code != 200:
-        raise RuntimeError(f"Gemini HTTP {resp.status_code}: {resp.text[:160]}")
+    if AI_USE_SEARCH:
+        payload["tools"] = [{"google_search": {}}]
+
+    # Try primary model first, then fall back cleanly on rate-limit / overload
+    candidate_models = list(dict.fromkeys([GEMINI_MODEL, "gemini-2.5-flash-lite", "gemini-2.5-flash"]))
+    resp = None
+    last_err = ""
+    for model_name in candidate_models:
+        url = (
+            f"https://generativelanguage.googleapis.com/v1beta/models/"
+            f"{model_name}:generateContent?key={api_key}"
+        )
+        resp = requests.post(url, json=payload, timeout=25)
+        if resp.status_code == 200:
+            break
+        last_err = f"Gemini ({model_name}) HTTP {resp.status_code}: {resp.text[:160]}"
+        if resp.status_code not in (429, 500, 503):
+            break
+    if resp is None or resp.status_code != 200:
+        raise RuntimeError(last_err or "Gemini request failed")
 
     data = resp.json()
     parts = (
@@ -135,7 +148,7 @@ def _call_gemini_audio(wav_bytes: bytes) -> str:
 
 
 async def _synth_mp3(text: str) -> bytes:
-    comm = edge_tts.Communicate(text, TTS_VOICE, rate="+4%")
+    comm = edge_tts.Communicate(text, TTS_VOICE, rate="+0%")
     chunks = []
     async for chunk in comm.stream():
         if chunk["type"] == "audio":
@@ -144,7 +157,7 @@ async def _synth_mp3(text: str) -> bytes:
 
 
 def synthesize_pcm_16k(text: str) -> bytes:
-    """Convert reply text to 16 kHz 16-bit signed LE mono PCM via edge-tts + ffmpeg."""
+    """Convert reply text to crisp 16 kHz 16-bit mono PCM tuned for micro-speakers."""
     mp3_bytes = asyncio.run(_synth_mp3(text))
     if not mp3_bytes:
         return b""
@@ -158,6 +171,8 @@ def synthesize_pcm_16k(text: str) -> bytes:
             "mp3",
             "-i",
             "pipe:0",
+            "-af",
+            "highpass=f=280,equalizer=f=2800:t=q:w=1.2:g=3.5,lowpass=f=7000,volume=0.85",
             "-ar",
             "16000",
             "-ac",
