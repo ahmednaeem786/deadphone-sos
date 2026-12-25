@@ -66,12 +66,14 @@ _WMO_CODES = {
 
 def _get_live_context(latest_loc: dict | None = None) -> str:
     """Build live local time, beacon GPS city/area, and Open-Meteo weather context."""
-    lat = 3.0706
-    lon = 101.6027
+    lat = float(os.getenv("DEFAULT_LAT", "0.0") or "0.0")
+    lon = float(os.getenv("DEFAULT_LON", "0.0") or "0.0")
+    has_coords = (lat != 0.0 or lon != 0.0)
     if isinstance(latest_loc, dict) and "latitude" in latest_loc and "longitude" in latest_loc:
         try:
             lat = float(latest_loc["latitude"])
             lon = float(latest_loc["longitude"])
+            has_coords = True
         except (TypeError, ValueError):
             pass
 
@@ -83,7 +85,7 @@ def _get_live_context(latest_loc: dict | None = None) -> str:
         or abs(lat - _GEO_CACHE["lat"]) > 0.005
         or abs(lon - _GEO_CACHE["lon"]) > 0.005
     )
-    if moved_geo or not _GEO_CACHE["place"]:
+    if has_coords and (moved_geo or not _GEO_CACHE["place"]):
         try:
             r = requests.get(
                 "https://nominatim.openstreetmap.org/reverse",
@@ -111,7 +113,7 @@ def _get_live_context(latest_loc: dict | None = None) -> str:
         or abs(lat - _WEATHER_CACHE["lat"]) > 0.01
         or abs(lon - _WEATHER_CACHE["lon"]) > 0.01
     )
-    if moved_wx or (now - _WEATHER_CACHE["ts"]) > 600 or not _WEATHER_CACHE["summary"]:
+    if has_coords and (moved_wx or (now - _WEATHER_CACHE["ts"]) > 600 or not _WEATHER_CACHE["summary"]):
         try:
             r = requests.get(
                 "https://api.open-meteo.com/v1/forecast",

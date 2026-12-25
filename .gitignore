@@ -26,6 +26,9 @@ state.json
 .pio/
 firmware/.pio/
 
+# Local LinkedIn / media screenshots
+screenshots/
+
 # IDE / OS
 .vscode/
 .DS_Store

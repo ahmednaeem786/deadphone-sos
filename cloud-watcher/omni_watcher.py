@@ -35,8 +35,8 @@ STATE_PATH = REPO_ROOT / os.getenv("OMNI_STATE_FILE", "keys/omni_state.json")
 APPLE_ACCOUNT_PATH = REPO_ROOT / os.getenv("APPLE_ACCOUNT_JSON", "keys/account.json")
 
 GOOGLE_TRACKERS = [
-    ("OK",  "Phone dead, I'm OK",      os.getenv("GOOGLE_OK_CANONIC_ID", "6b2344f6-0000-21d7-8999-441030409d53")),
-    ("SOS", "EMERGENCY - NEED HELP",   os.getenv("GOOGLE_SOS_CANONIC_ID", "6b23a9ac-0000-26ca-b68f-3c286d440bc2")),
+    ("OK",  "Phone dead, I'm OK",      os.getenv("GOOGLE_OK_CANONIC_ID", "").strip()),
+    ("SOS", "EMERGENCY - NEED HELP",   os.getenv("GOOGLE_SOS_CANONIC_ID", "").strip()),
 ]
 
 APPLE_KEYS_FILES = [

@@ -35,8 +35,9 @@ When your phone dies or has no service, turn on the box, tap **`OK`** or **`SOS`
   - Field-tested with **39s–2.5 min** end-to-end crowdsourced `SOS` email delivery.
 - **Instant + Periodic Open Public Wi-Fi SMTP Fallback:**
   - When **`SOS`** is triggered (and automatically every **3 minutes** while in `SOS`), checks any saved Wi-Fi networks in gitignored `keys/wifi_secrets.h` and up to 3 strongest open public Wi-Fis, verifying real SMTP delivery per network before resuming Dual BLE.
-- **One UI 8 Watch–Inspired 6-Tile Carousel UI (`ST7789` @ 80 MHz SPI + 8 MB PSRAM 60 FPS Slide Engine + `CST816`):**
-  - True pitch-black AMOLED theme with soft charcoal squircle cards (`18–26 px` radius), live **MYT (`UTC+8`) digital watch clock** in the top bar, subtle breathing radio pulse animation, and **60 FPS ease-out horizontal slide transitions** powered by PSRAM double-buffering across 6 human-finger-sized Tiles (`Beacon` ↔ `Spotify` ↔ `ICE` ↔ `Radar` ↔ `2FA` ↔ `Settings`).
+- **One UI 8 Watch–Inspired 9-Tile Carousel UI (`ST7789` @ 80 MHz SPI + 8 MB PSRAM 60 FPS Slide Engine + `CST816`):**
+  - True pitch-black AMOLED theme with soft charcoal squircle cards (`18–26 px` radius), live digital watch clock in the top bar, subtle breathing radio pulse animation, and **60 FPS ease-out horizontal slide transitions** powered by PSRAM double-buffering across 9 human-finger-sized Tiles:
+    `Beacon` ↔ `Desk AI` ↔ `Spotify` ↔ `Voice` ↔ `Macros` ↔ `ICE` ↔ `Radar` ↔ `2FA` ↔ `Settings`.
   - **One-handed navigation:** Swipe Left/Right anywhere on screen **OR** short-press the physical **Left (`GPIO 0`) / Right (`GPIO 4`)** side buttons to glide between Tiles! Holding Left/Right `0.6s` still triggers instant `OK` / `SOS` from any screen (even locked).
   - **4-Mode Control (`OK` / `TAG` / `IDLE` / `SOS`):**
     - **`OK`** (`100–200ms`, `+9 dBm`), **`SOS`** (`20–30ms`, `+20 dBm` max range), **`TAG`** (ultra-low-power **Lost Keychain Tracker** mode: `800–1000ms`, `+6 dBm`, `15s` Google ↔ Apple slot switch, drops CPU to `80 MHz` when screen sleeps for **2–3+ day battery**), and **`IDLE`** (stops BLE completely without powering off).
@@ -52,10 +53,11 @@ When your phone dies or has no service, turn on the box, tap **`OK`** or **`SOS`
     - **Now Playing:** Live track title, artist, progress bar, active device name, `<<` / `PLAY-PAUSE` / `>>`, and `V-` / `V+` volume controls.
     - **Device Switcher (`DEV`):** Lists active Spotify Connect devices (phone, laptop, iPad) and transfers/starts playback with 1 tap.
     - **Library & Playlists (`LIB`):** Browse **Liked Songs** or your **Playlists**, tap `PLAY ALL` or scroll and tap any individual track to start playing it straight on your phone or laptop. OAuth credentials stored locally in gitignored `keys/spotify_secrets.h` (generated via `python tools/spotify_auth.py`).
-  - **Always-On Desk Companion Continuous Voice AI (`Gemini 2.5 Flash` + Google Search + Microsoft Neural TTS, Tile 2):**
-    - Expressive animated One UI glowing eyes that blink and react live to your voice; **auto-sleep & auto-lock pause automatically** while on the AI Tile (resuming immediately when you switch to any other tile!).
-    - **Across-the-room far-field dual-mic pickup:** Boosts `ES7210` to `+33 dB` with dual-mic summing, **adaptive room noise-floor VAD** (auto-calibrates to AC/PC fan hum), and a **0.4s PSRAM pre-roll ring buffer** so the first syllable is never cut off.
-    - Hands-free continuous conversation loop: speak naturally → auto-sends on silence to your private Azure VM (`/ai_chat`) → displays the reply + speaks it out loud via `edge-tts` Neural Voice → automatically listens for your next sentence!
+  - **Always-On Desk Companion Continuous Voice AI (`Groq Whisper` + `Gemini 2.5 Flash` + Live GPS Weather + Neural TTS, Tile 2):**
+    - Expressive animated One UI glowing eyes that blink and react live to your voice; **auto-sleep & auto-lock pause automatically** while on the AI Tile (resuming immediately when you switch to any other tile).
+    - **Pinpoint Hands-Free Vocal VAD:** `ES7210` dual-mic array (`+27 dB` clean headroom) with an on-device ~380 Hz vocal high-pass filter (strips AC/PC fan hum), asymmetric anti-runaway noise floor, and a **0.6s PSRAM pre-roll ring buffer** so the first syllable is never cut off.
+    - **Edge-to-Cloud Audio Pipeline (`/ai_chat`):** Streams 16 kHz WAV to the Azure VM → `ffmpeg` spectral denoise (`afftdn`) + dynamic leveling (`dynaudnorm`) → **Groq `whisper-large-v3-turbo` STT** (with exact multi-turn transcript memory) → **Gemini 2.5 Flash** (auto-injected with live beacon GPS area via OpenStreetMap Nominatim + real-time weather/rain forecast via Open-Meteo + local time) → **Microsoft Neural TTS** (`edge-tts`) with micro-speaker vocal EQ (`280 Hz` HPF + `2.8 kHz` clarity boost).
+    - **Distance-Adaptive Speaker Volume:** Measures your average speech RMS per turn and automatically scales ES8311 DAC output inversely (`45%` when close up → `100%` when across the room), with clean unity-centered DAC gain (`0x84–0xC4`) for zero clipping.
   - **Pocket Offline Voice Recorder + Loud SOS Siren + Wireless SD File Browser (`ES7210` + `ES8311` + `DEADPHONE-FILES`, Tile 4):**
     - 1-tap **`RECORD MEMO`** streams 16 kHz 16-bit dual-mic mono `.wav` voice memos via a 16 KB PSRAM buffer (zero dropped samples!) directly to `/voice/rec_XXX.wav` on your 32 GB MicroSD card, with **`PLAY`** speaker playback and a loud **`SIREN`** emergency burst.
     - 1-tap **`FILES`** spins up **`DEADPHONE-FILES`** (`192.168.4.1`) so you can play `.wav` recordings in your browser, download `/deadphone_log.csv` or voice memos, or delete files wirelessly from any phone, iPad, or laptop.
@@ -69,8 +71,9 @@ When your phone dies or has no service, turn on the box, tap **`OK`** or **`SOS`
   - **Interactive Slide-to-Unlock Lock Screen:** Drag the glowing thumb knob across the bottom track to unlock after waking with `PWR` (toggleable in `SETUP` & persisted in NVS alongside PWM brightness and Auto-Off timer); physical `OK` / `SOS` side buttons still work with a `600ms` hold even while locked.
 - **Live Signal Radar Screen (2×2 Metric Cards):**
   - 1-tap **`RADAR`** dashboard showing **BLE Total**, **Best RSSI**, **Android / iOS counts**, **Open / Total Wi-Fi APs**, and a **Relay Coverage badge (`STRONG` / `FAIR` / `LOW`)**; automatically pauses & resumes BLE around scans.
-- **Full-Time Crash-Safe MicroSD + LittleFS Logging (`/deadphone_log.csv` + `/events.log`):**
-  - Mounts the onboard 4-bit **SD_MMC MicroSD slot** (`CLK=16, CMD=15, D0=17, D1=18, D2=13, D3=14`) on boot and appends every boot, wake, mode change, radar scan, Wi-Fi SOS, and 10-minute battery heartbeat to `/deadphone_log.csv` (`boot_id, utc_iso, uptime_s, bat_pct, bat_mv, charging, mode, event`) with immediate `flush()` + `close()` so it survives sudden 0% battery cutoffs and continues seamlessly across reboots. Automatically falls back to internal LittleFS if no card is inserted.
+- **End-to-End Soak-Test Telemetry (Crash-Safe MicroSD CSV + 25 MB Azure Rotating Log):**
+  - **ESP32 MicroSD (`/deadphone_log.csv`):** Mounts the onboard 4-bit **SD_MMC slot** (`CLK=16, CMD=15, D0=17, D1=18, D2=13, D3=14`) on boot and records exact `esp_reset_reason()`, free heap/PSRAM KB, physical button presses, 2FA unlocks/HID auto-types, AI turn latencies/RMS/auto-vol/HTTP errors, Spotify/Wi-Fi/audio errors, and 10-minute battery & memory health heartbeats with immediate `flush()` + `close()` so logs survive 0% battery cutoffs and reboots.
+  - **Azure VM Rotating Log + Live Viewer (`keys/azure_events.log` + `/logs?token=...`):** Persists all Google/Apple polls, SMTP alerts, Groq STT transcripts, Gemini timings, and exceptions across 5 × 5 MB rotating files with a token-protected auto-refreshing dark-mode web viewer and download button.
 - **24/7 Dual-Network Cloud Hosting (Microsoft Azure for Students — True Always-On VM):**
   - Runs `google_watcher.py` as a `systemd` service (`deadphone-watcher.service`) on an Ubuntu 24.04 `Standard_B2ats_v2` VM (free tier eligible, zero credit card, never sleeps), polling **Google Find Hub every 60s** and **Apple Find My every 5 minutes** (single gentle batched request via local `christld/macless-haystack` CoreADI container on `127.0.0.1:6176` — no Mac required and Apple-account-safe).
   - **Private Live Keychain Map (`MAP_PORT=8080` + `MAP_TOKEN`):** Persists the last 40 decrypted Google + Apple GPS pings in `keys/location_history.json` and serves a token-protected dark-mode mobile Leaflet map (`/?token=...`) with accuracy circles, recent trail, auto-refresh, and 1-tap *Open in Google Maps* (installable to your phone Home Screen as a PWA).
@@ -178,15 +181,17 @@ pio run -d firmware -t upload --upload-port COM8
 
 ---
 
-## Roadmap (Prioritized Build Order)
+## Roadmap
 
-1. **Auto Fall / Impact SOS (`QMI8658` 6-axis IMU @ `0x6B`)** — 15s cancel countdown on hard impact + motion-adaptive BLE interval
-2. **Pocket USB / BLE Macro & Media Controller** — native USB-OTG / BLE HID Stream Deck & Spotify controls (plus optional USB HID 2FA auto-typer)
-3. **USB MicroSD Card Reader Mode + Pocket Offline Voice Notes (`ES7210` @ `0x40`)** — mount TF slot over USB-C + record `.wav` voice memos / Wi-Fi Voice Memo SOS
-4. **Oracle Always Free VPS Backup** — secondary forever-free always-on Ubuntu VM option if ever moving off Azure for Students
+- [x] **Pocket USB-C Composite HID** — YubiKey-style 2FA Auto-Typer + PC Macro Pad
+- [x] **Offline Voice Recorder + Wireless SD File Browser** — `ES7210`/`ES8311` WAV memos + `DEADPHONE-FILES` web drive
+- [x] **Always-On Desk Companion Continuous Voice AI** — Groq Whisper + Gemini 2.5 Flash + live GPS weather + distance-adaptive speaker volume
+- [x] **End-to-End Soak-Test Telemetry** — crash-safe MicroSD CSV + 25 MB Azure rotating log viewer
+- [ ] **Auto Fall / Impact SOS + Pedometer (`QMI8658` 6-axis IMU @ `0x6B`)** — 15s cancel countdown on hard impact + motion-adaptive BLE interval
+- [ ] **Oracle Always Free VPS Backup** — secondary forever-free always-on Ubuntu VM option
 
 ---
 
 ## Security Notice
 
-Never commit anything from `keys/`, `backups/`, `vendor/`, `.env`, or `*.bin` files. Always keep this repository **private** if you store deployment configs or run GitHub Actions.
+All sensitive credentials (`keys/`, `backups/`, `vendor/`, `.env`, `*.bin`) are strictly gitignored and never committed. Copy the provided `*.example.h` and `.env.example` templates locally when deploying your own instance.

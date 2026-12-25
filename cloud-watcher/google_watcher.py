@@ -92,17 +92,17 @@ from SpotApi.UploadPrecomputedPublicKeyIds.upload_precomputed_public_key_ids imp
     refresh_custom_trackers,
 )
 
-# Default tracker mapping (override via .env if needed)
+# Default tracker mapping (configure GOOGLE_OK_CANONIC_ID & GOOGLE_SOS_CANONIC_ID in .env)
 TRACKERS = [
     (
         "OK",
         "Phone dead, I'm OK",
-        os.getenv("GOOGLE_OK_CANONIC_ID", "6b2344f6-0000-21d7-8999-441030409d53"),
+        os.getenv("GOOGLE_OK_CANONIC_ID", "").strip(),
     ),
     (
         "SOS",
         "EMERGENCY - NEED HELP",
-        os.getenv("GOOGLE_SOS_CANONIC_ID", "6b23a9ac-0000-26ca-b68f-3c286d440bc2"),
+        os.getenv("GOOGLE_SOS_CANONIC_ID", "").strip(),
     ),
 ]
 
@@ -514,7 +514,7 @@ LIVE_MAP_HTML = """<!doctype html>
 <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
 <script>
 const token = new URLSearchParams(location.search).get("token") || "";
-const map = L.map("map", { zoomControl: false }).setView([3.07, 101.60], 13);
+const map = L.map("map", { zoomControl: false }).setView([0, 0], 2);
 L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", {
   attribution: "&copy; OpenStreetMap contributors", maxZoom: 19
 }).addTo(map);
