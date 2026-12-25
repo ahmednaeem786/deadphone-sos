@@ -1441,6 +1441,7 @@ static void dumpSdLog() {
 #include "wifi_manager.h"
 #include "spotify_remote.h"
 #include "usb_hid_tools.h"
+#include "sd_file_server.h"
 #include "voice_recorder.h"
 
 static void drawCurrentTile() {
@@ -1496,6 +1497,7 @@ static void animateTileSlide(int dir) {
 static void switchTile(int delta) {
   if (currentPage == PAGE_SPOTIFY) closeSpotifyRemote();
   if (currentPage == PAGE_VOICE && voiceRecActive) stopVoiceRecording();
+  if (currentPage == PAGE_VOICE && sdFilesApActive) stopSdFilesAp();
   if (currentPage == PAGE_TOTP) totpUnlocked = false;
   iceReturnPage = PAGE_BEACON;
 
@@ -1873,8 +1875,8 @@ void loop() {
   }
 #endif
 
-  // 1c. Service Captive Portal DNS + HTTP when HELP AP or Wi-Fi Setup AP is active
-  if (helpApActive || wifiSetupApActive) {
+  // 1c. Service Captive Portal DNS + HTTP when HELP AP, Wi-Fi Setup AP, or SD File Server AP is active
+  if (helpApActive || wifiSetupApActive || sdFilesApActive) {
     dnsServer.processNextRequest();
     helpWebServer.handleClient();
   }
@@ -1964,7 +1966,7 @@ void loop() {
   unsigned long timeout = (currentPage == PAGE_BEACON || currentPage == PAGE_LOCK)
                               ? screenTimeoutMs
                               : ((currentPage == PAGE_SPOTIFY || currentPage == PAGE_WIFI) ? 90000UL : RADAR_TIMEOUT_MS);
-  if (screenOn && (millis() - lastUiTouch >= timeout) && !voiceRecActive) {
+  if (screenOn && (millis() - lastUiTouch >= timeout) && !voiceRecActive && !sdFilesApActive) {
     if (currentPage == PAGE_SPOTIFY) closeSpotifyRemote();
     if (currentPage == PAGE_WIFI) stopWifiSetupAp();
     totpUnlocked = false;
@@ -2278,5 +2280,5 @@ void loop() {
     pwrPressStart = 0;
   }
 
-  delay(20);
+  if (!voiceRecActive) delay(20);
 }

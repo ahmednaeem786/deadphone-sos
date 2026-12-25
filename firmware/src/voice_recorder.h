@@ -1,5 +1,6 @@
 #pragma once
-// Offline Pocket Voice Recorder (ES7210 Dual Mic -> MicroSD .WAV) + ES8311 Speaker Playback & SOS Siren
+// Offline Pocket Voice Recorder (ES7210 Dual Mic -> 16KB PSRAM Buffer -> MicroSD .WAV)
+// + ES8311 Speaker Playback & Loud SOS Siren + 1-Tap Wireless SD File Browser
 // Official Waveshare ESP32-S3-Touch-LCD-1.54 Audio Pinout:
 // PA_CTRL=7, MCLK=8, BCLK=9, WS=10, DIN(Mic)=11, DOUT(Spk)=12, I2C(SDA=42, SCL=41)
 
@@ -15,14 +16,18 @@ static constexpr int     PIN_I2S_DOUT  = 12;  // To ES8311 speaker DAC
 static constexpr uint8_t ES8311_ADDR   = 0x18;
 static constexpr uint8_t ES7210_ADDR   = 0x40;
 
+static constexpr size_t  VOICE_STAGE_CAP = 16384;  // 16KB PSRAM staging buffer (~0.5s @ 16kHz mono)
+
 static I2SClass      audioI2s;
-static bool          audioReady     = false;
-static bool          voiceRecActive = false;
+static bool          audioReady      = false;
+static bool          voiceRecActive  = false;
 static File          voiceFile;
-static uint32_t      voiceDataBytes = 0;
-static unsigned long voiceStartMs   = 0;
-static String        lastVoicePath  = "";
-static String        voiceStatusMsg = "Ready (32GB SD)";
+static uint8_t      *voiceStageBuf   = nullptr;
+static size_t        voiceStageLen   = 0;
+static uint32_t      voiceDataBytes  = 0;
+static unsigned long voiceStartMs    = 0;
+static String        lastVoicePath   = "";
+static String        voiceStatusMsg  = "Ready (32GB SD)";
 
 static void codecWriteReg(uint8_t addr, uint8_t reg, uint8_t val) {
   Wire.beginTransmission(addr);
@@ -32,48 +37,50 @@ static void codecWriteReg(uint8_t addr, uint8_t reg, uint8_t val) {
 }
 
 static void initEs8311Speaker() {
-  // Minimal clean 16kHz 16-bit I2S slave setup for ES8311 (MCLK = 256 * Fs = 4.096 MHz)
+  // Clean 16kHz 16-bit I2S slave setup for ES8311 (MCLK = 256 * Fs = 4.096 MHz)
   codecWriteReg(ES8311_ADDR, 0x00, 0x1F);  // Reset
   delay(10);
   codecWriteReg(ES8311_ADDR, 0x00, 0x80);  // Power up
-  codecWriteReg(ES8311_ADDR, 0x01, 0x3F);  // Enable all clocks (MCLK from pin)
+  codecWriteReg(ES8311_ADDR, 0x01, 0x3F);  // Enable clocks from MCLK pin
   codecWriteReg(ES8311_ADDR, 0x02, 0x00);  // Pre-div = 1
   codecWriteReg(ES8311_ADDR, 0x03, 0x10);  // ADC OSR
   codecWriteReg(ES8311_ADDR, 0x04, 0x10);  // DAC OSR
   codecWriteReg(ES8311_ADDR, 0x05, 0x00);  // Clock div = 1
   codecWriteReg(ES8311_ADDR, 0x06, 0x03);  // BCLK div
   codecWriteReg(ES8311_ADDR, 0x07, 0x00);
-  codecWriteReg(ES8311_ADDR, 0x08, 0xFF);
+  codecWriteReg(ES8311_ADDR, 0x08, 0xFF);  // LRCK div = 256
   codecWriteReg(ES8311_ADDR, 0x09, 0x0C);  // SDP IN: 16-bit I2S
   codecWriteReg(ES8311_ADDR, 0x0A, 0x0C);  // SDP OUT: 16-bit I2S
   codecWriteReg(ES8311_ADDR, 0x0D, 0x01);  // Power up analog
-  codecWriteReg(ES8311_ADDR, 0x0E, 0x02);  // Enable analog PGA/ADC
+  codecWriteReg(ES8311_ADDR, 0x0E, 0x02);  // Enable analog
   codecWriteReg(ES8311_ADDR, 0x12, 0x00);  // Power up DAC
-  codecWriteReg(ES8311_ADDR, 0x13, 0x10);  // Enable output to HP/SPK
+  codecWriteReg(ES8311_ADDR, 0x13, 0x10);  // Enable speaker output
+  codecWriteReg(ES8311_ADDR, 0x1C, 0x6A);  // Clean DC-block HPF
   codecWriteReg(ES8311_ADDR, 0x31, 0x00);  // Unmute DAC
-  codecWriteReg(ES8311_ADDR, 0x32, 0xBF);  // DAC volume (~80%)
+  codecWriteReg(ES8311_ADDR, 0x32, 0xC8);  // DAC volume (~85%, crisp & loud)
   codecWriteReg(ES8311_ADDR, 0x37, 0x08);  // DAC ramp
 }
 
 static void initEs7210Mic() {
-  // Minimal clean 16kHz 16-bit I2S slave setup for ES7210 dual-mic ADC
+  // Clean 16kHz 16-bit I2S slave setup for ES7210 dual-mic ADC (+24dB anti-clipping gain)
   codecWriteReg(ES7210_ADDR, 0x00, 0xFF);  // Reset
   delay(10);
   codecWriteReg(ES7210_ADDR, 0x00, 0x41);  // Release reset
-  codecWriteReg(ES7210_ADDR, 0x01, 0x3F);  // Enable clocks
-  codecWriteReg(ES7210_ADDR, 0x02, 0xC1);  // MCLK/LRCK ratio for 16kHz (256x)
-  codecWriteReg(ES7210_ADDR, 0x03, 0x04);
-  codecWriteReg(ES7210_ADDR, 0x04, 0x01);
-  codecWriteReg(ES7210_ADDR, 0x05, 0x00);
-  codecWriteReg(ES7210_ADDR, 0x06, 0x00);
-  codecWriteReg(ES7210_ADDR, 0x07, 0x20);  // OSR
+  codecWriteReg(ES7210_ADDR, 0x01, 0x3F);  // Clock off while configuring
+  codecWriteReg(ES7210_ADDR, 0x06, 0x00);  // Enable digital/analog clocks
+  codecWriteReg(ES7210_ADDR, 0x07, 0x20);  // OSR = 64
+  codecWriteReg(ES7210_ADDR, 0x02, 0xC1);  // DLL bypass, ADC_DIV=1 (MCLK/LRCK=256)
+  codecWriteReg(ES7210_ADDR, 0x03, 0x04);  // MCLK/LRCK ratio
+  codecWriteReg(ES7210_ADDR, 0x04, 0x01);  // LRCK_DIVH = 1
+  codecWriteReg(ES7210_ADDR, 0x05, 0x00);  // LRCK_DIVL = 0 (256)
   codecWriteReg(ES7210_ADDR, 0x08, 0x14);  // Slave I2S
-  codecWriteReg(ES7210_ADDR, 0x11, 0x60);  // 16-bit standard I2S
+  codecWriteReg(ES7210_ADDR, 0x11, 0x60);  // 16-bit standard Philips I2S
+  codecWriteReg(ES7210_ADDR, 0x12, 0x00);  // Standard 2-ch stereo I2S (not TDM)
   codecWriteReg(ES7210_ADDR, 0x40, 0x42);  // Analog power up
-  codecWriteReg(ES7210_ADDR, 0x41, 0x70);  // Mic bias 2.87V
+  codecWriteReg(ES7210_ADDR, 0x41, 0x70);  // Mic1/2 bias 2.87V
   codecWriteReg(ES7210_ADDR, 0x42, 0x70);
-  codecWriteReg(ES7210_ADDR, 0x43, 0x1B);  // Mic1 gain +30dB
-  codecWriteReg(ES7210_ADDR, 0x44, 0x1B);  // Mic2 gain +30dB
+  codecWriteReg(ES7210_ADDR, 0x43, 0x16);  // Mic1 gain +24dB (clean, avoids clipping!)
+  codecWriteReg(ES7210_ADDR, 0x44, 0x16);  // Mic2 gain +24dB
   codecWriteReg(ES7210_ADDR, 0x47, 0x08);  // Power up Mic1/2 PGA
   codecWriteReg(ES7210_ADDR, 0x48, 0x08);
   codecWriteReg(ES7210_ADDR, 0x4B, 0x0F);  // Power up ADC1/2
@@ -85,6 +92,10 @@ static bool ensureAudioInit() {
   if (audioReady) return true;
   pinMode(PIN_PA_CTRL, OUTPUT);
   digitalWrite(PIN_PA_CTRL, LOW);
+
+  if (!voiceStageBuf) {
+    voiceStageBuf = static_cast<uint8_t *>(ps_malloc(VOICE_STAGE_CAP));
+  }
 
   audioI2s.setPins(PIN_I2S_BCLK, PIN_I2S_WS, PIN_I2S_DOUT, PIN_I2S_DIN, PIN_I2S_MCLK);
   if (!audioI2s.begin(I2S_MODE_STD, 16000, I2S_DATA_BIT_WIDTH_16BIT, I2S_SLOT_MODE_STEREO)) {
@@ -125,7 +136,15 @@ static void writeWavHeader(File &f, uint32_t dataSize, uint32_t sampleRate = 160
   f.write(hdr, 44);
 }
 
+static void flushVoiceStageToSd() {
+  if (!voiceFile || !voiceStageBuf || voiceStageLen == 0) return;
+  size_t written = voiceFile.write(voiceStageBuf, voiceStageLen);
+  voiceDataBytes += written;
+  voiceStageLen = 0;
+}
+
 static void startVoiceRecording() {
+  stopSdFilesAp();
   if (!sdMounted) {
     voiceStatusMsg = "No MicroSD card!";
     return;
@@ -136,7 +155,6 @@ static void startVoiceRecording() {
   }
   if (!SD_MMC.exists("/voice")) SD_MMC.mkdir("/voice");
 
-  // Pick next sequential filename /voice/rec_001.wav ..
   char path[32];
   int idx = 1;
   while (idx < 999) {
@@ -151,6 +169,7 @@ static void startVoiceRecording() {
   }
   writeWavHeader(voiceFile, 0, 16000);
   voiceDataBytes = 0;
+  voiceStageLen  = 0;
   voiceStartMs   = millis();
   lastVoicePath  = path;
   voiceRecActive = true;
@@ -161,6 +180,7 @@ static void startVoiceRecording() {
 static void stopVoiceRecording() {
   if (!voiceRecActive) return;
   voiceRecActive = false;
+  flushVoiceStageToSd();
   if (voiceFile) {
     writeWavHeader(voiceFile, voiceDataBytes, 16000);
     voiceFile.flush();
@@ -175,17 +195,32 @@ static void stopVoiceRecording() {
 
 static void serviceVoiceRecording() {
   if (!voiceRecActive || !voiceFile) return;
-  // Read stereo 16-bit I2S frames from ES7210 and save left channel as 16kHz mono WAV
-  static int16_t rawStereo[256];
-  static int16_t monoOut[128];
+  // Read 2KB stereo I2S DMA block (1024 mono bytes = 32ms) with ZERO loop delay!
+  static int16_t rawStereo[1024];
   size_t got = audioI2s.readBytes(reinterpret_cast<char *>(rawStereo), sizeof(rawStereo));
   size_t frames = got / 4;
-  if (frames > 0) {
+  if (frames == 0) return;
+
+  if (voiceStageBuf) {
+    if (voiceStageLen + frames * 2 > VOICE_STAGE_CAP) {
+      flushVoiceStageToSd();
+    }
+    int16_t *dst = reinterpret_cast<int16_t *>(voiceStageBuf + voiceStageLen);
+    for (size_t i = 0; i < frames; i++) {
+      // Average L+R dual-mic channels for cleaner signal & lower noise floor
+      int32_t mix = (static_cast<int32_t>(rawStereo[i * 2]) + static_cast<int32_t>(rawStereo[i * 2 + 1])) / 2;
+      dst[i] = static_cast<int16_t>(mix);
+    }
+    voiceStageLen += frames * 2;
+    if (voiceStageLen >= VOICE_STAGE_CAP - 1024) {
+      flushVoiceStageToSd();
+    }
+  } else {
+    static int16_t monoOut[512];
     for (size_t i = 0; i < frames; i++) {
       monoOut[i] = rawStereo[i * 2];
     }
-    size_t written = voiceFile.write(reinterpret_cast<uint8_t *>(monoOut), frames * 2);
-    voiceDataBytes += written;
+    voiceDataBytes += voiceFile.write(reinterpret_cast<uint8_t *>(monoOut), frames * 2);
   }
 }
 
@@ -197,13 +232,13 @@ static void playLastVoiceMemo() {
   if (!ensureAudioInit()) return;
   File f = SD_MMC.open(lastVoicePath, FILE_READ);
   if (!f) return;
-  f.seek(44);  // Skip WAV header
+  f.seek(44);
 
   digitalWrite(PIN_PA_CTRL, HIGH);
-  delay(20);
+  delay(25);
 
-  static int16_t monoBuf[128];
-  static int16_t stereoBuf[256];
+  static int16_t monoBuf[256];
+  static int16_t stereoBuf[512];
   while (f.available()) {
     size_t n = f.read(reinterpret_cast<uint8_t *>(monoBuf), sizeof(monoBuf));
     size_t samples = n / 2;
@@ -224,7 +259,6 @@ static void playSosSirenBurst() {
   delay(15);
   static int16_t buf[256];
   float phase = 0.0f;
-  // 2.5-second loud alternating 1100Hz <-> 2200Hz SOS siren!
   for (int sweep = 0; sweep < 5; sweep++) {
     float freq = (sweep % 2 == 0) ? 1850.0f : 1150.0f;
     float step = 2.0f * 3.1415926f * freq / 16000.0f;
@@ -246,6 +280,22 @@ static void drawVoicePage() {
   tft.fillScreen(C_BG);
   drawStatusHeader();
 
+  if (sdFilesApActive) {
+    tft.fillRoundRect(10, 36, 220, 140, 18, C_CARD);
+    drawCenteredText("SD WIRELESS DRIVE", 120, 62, &FreeSansBold9pt7b, C_GOOGLE);
+    drawCenteredText("Join Wi-Fi on phone/PC:", 120, 88, &FreeSans9pt7b, C_TEXT_DIM);
+    drawCenteredText("DEADPHONE-FILES", 120, 116, &FreeSansBold9pt7b, C_OK);
+    drawCenteredText("Open 192.168.4.1", 120, 144, &FreeSans9pt7b, C_CYAN);
+    drawCenteredText("Play/Download WAV & CSV", 120, 166, &FreeSans9pt7b, C_TEXT_DIM);
+
+    tft.fillRoundRect(20, 184, 200, 40, 20, C_SOS_DIM);
+    tft.drawRoundRect(20, 184, 200, 40, 20, C_SOS);
+    drawCenteredText("STOP FILE SERVER", 120, 210, &FreeSansBold9pt7b, C_WHITE);
+    drawTileDots(2, C_GOOGLE);
+    flushDisplay();
+    return;
+  }
+
   // Status Card (y = 35..105, One UI Squircle r = 18)
   tft.fillRoundRect(10, 35, 220, 70, 18, C_CARD);
   tft.drawRoundRect(10, 35, 220, 70, 18, voiceRecActive ? C_SOS : C_BORDER);
@@ -255,45 +305,59 @@ static void drawVoicePage() {
     snprintf(tBuf, sizeof(tBuf), "REC  %02lu:%02lu", secs / 60, secs % 60);
     tft.fillCircle(42, 62, 7, C_SOS);
     drawCenteredText(tBuf, 130, 68, &FreeSansBold12pt7b, C_SOS);
-    drawCenteredText("Saving WAV to MicroSD...", 120, 92, &FreeSans9pt7b, C_TEXT_DIM);
+    drawCenteredText("16kHz PSRAM -> SD WAV", 120, 92, &FreeSans9pt7b, C_TEXT_DIM);
   } else {
     drawCenteredText("VOICE MEMOS", 120, 64, &FreeSansBold12pt7b, C_WHITE);
     drawCenteredText(voiceStatusMsg.c_str(), 120, 92, &FreeSans9pt7b, C_CYAN);
   }
 
-  // HUGE Primary Action Pill: [ REC VOICE ] / [ STOP & SAVE ] (y = 113..169, 220x56px!)
+  // HUGE Primary Action Pill: [ RECORD MEMO ] / [ STOP & SAVE ] (y = 113..169)
   tft.fillRoundRect(10, 113, 220, 56, 26, voiceRecActive ? C_SOS : C_SOS_DIM);
   tft.drawRoundRect(10, 113, 220, 56, 26, C_SOS);
   drawCenteredText(voiceRecActive ? "STOP & SAVE" : "RECORD MEMO", 120, 147, &FreeSansBold12pt7b, C_WHITE);
 
-  // Bottom 2 BIG Pills: [ PLAY LAST ] | [ SOS SIREN ] (y = 177..223)
-  tft.fillRoundRect(10, 177, 106, 46, 20, C_CARD);
-  tft.drawRoundRect(10, 177, 106, 46, 20, C_OK_DIM);
-  drawCenteredText("PLAY", 63, 206, &FreeSansBold9pt7b, C_OK);
+  // Bottom 3 Crisp One UI Pills: [ PLAY ] [ SIREN ] [ FILES ] (y = 177..223)
+  tft.fillRoundRect(10, 177, 68, 46, 18, C_CARD);
+  tft.drawRoundRect(10, 177, 68, 46, 18, C_OK_DIM);
+  drawCenteredText("PLAY", 44, 206, &FreeSansBold9pt7b, C_OK);
 
-  tft.fillRoundRect(124, 177, 106, 46, 20, C_CARD);
-  tft.drawRoundRect(124, 177, 106, 46, 20, C_IDLE_DIM);
-  drawCenteredText("SIREN", 177, 206, &FreeSansBold9pt7b, C_IDLE);
+  tft.fillRoundRect(86, 177, 68, 46, 18, C_CARD);
+  tft.drawRoundRect(86, 177, 68, 46, 18, C_IDLE_DIM);
+  drawCenteredText("SIREN", 120, 206, &FreeSansBold9pt7b, C_IDLE);
+
+  tft.fillRoundRect(162, 177, 68, 46, 18, C_GOOGLE);
+  drawCenteredText("FILES", 196, 206, &FreeSansBold9pt7b, C_WHITE);
 
   drawTileDots(2, C_SOS);
   flushDisplay();
 }
 
 static void handleVoiceTouch(int16_t tx, int16_t ty) {
+  if (sdFilesApActive) {
+    if (ty >= 180) {
+      stopSdFilesAp();
+      drawVoicePage();
+    }
+    return;
+  }
+
   if (ty >= 110 && ty <= 172) {
     if (voiceRecActive) stopVoiceRecording();
     else startVoiceRecording();
     drawVoicePage();
   } else if (ty >= 175 && ty <= 226 && !voiceRecActive) {
-    if (tx < 120) {
+    if (tx < 82) {
       voiceStatusMsg = "Playing...";
       drawVoicePage();
       playLastVoiceMemo();
       drawVoicePage();
-    } else {
+    } else if (tx < 158) {
       voiceStatusMsg = "SOS SIREN!";
       drawVoicePage();
       playSosSirenBurst();
+      drawVoicePage();
+    } else {
+      startSdFilesAp();
       drawVoicePage();
     }
   }

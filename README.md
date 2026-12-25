@@ -52,8 +52,9 @@ When your phone dies or has no service, turn on the box, tap **`OK`** or **`SOS`
     - **Now Playing:** Live track title, artist, progress bar, active device name, `<<` / `PLAY-PAUSE` / `>>`, and `V-` / `V+` volume controls.
     - **Device Switcher (`DEV`):** Lists active Spotify Connect devices (phone, laptop, iPad) and transfers/starts playback with 1 tap.
     - **Library & Playlists (`LIB`):** Browse **Liked Songs** or your **Playlists**, tap `PLAY ALL` or scroll and tap any individual track to start playing it straight on your phone or laptop. OAuth credentials stored locally in gitignored `keys/spotify_secrets.h` (generated via `python tools/spotify_auth.py`).
-  - **Pocket Offline Voice Recorder + Loud SOS Siren (`ES7210` Dual Mic + `ES8311` Speaker, Tile 3):**
-    - 1-tap **`RECORD MEMO`** streams 16 kHz 16-bit `.wav` voice memos directly to `/voice/rec_XXX.wav` on your 32 GB MicroSD card, with **`PLAY`** speaker playback and a loud **`SIREN`** emergency burst on the onboard NS4150B speaker amp (`GPIO 7`).
+  - **Pocket Offline Voice Recorder + Loud SOS Siren + Wireless SD File Browser (`ES7210` + `ES8311` + `DEADPHONE-FILES`, Tile 3):**
+    - 1-tap **`RECORD MEMO`** streams 16 kHz 16-bit dual-mic mono `.wav` voice memos via a 16 KB PSRAM buffer (zero dropped samples!) directly to `/voice/rec_XXX.wav` on your 32 GB MicroSD card, with **`PLAY`** speaker playback and a loud **`SIREN`** emergency burst.
+    - 1-tap **`FILES`** spins up **`DEADPHONE-FILES`** (`192.168.4.1`) so you can play `.wav` recordings in your browser, download `/deadphone_log.csv` or voice memos, or delete files wirelessly from any phone, iPad, or laptop.
   - **USB-C 2FA Auto-Typer + PC Macro Pad (`USBHIDKeyboard` + `USBHIDConsumerControl`, Tile 4 & Tile 7):**
     - Tap the big 6-digit code card on your **2FA Tile** while plugged into any laptop over USB-C to auto-type the 6-digit TOTP code + Enter like a hardware YubiKey.
     - Dedicated **USB-C Macro Pad Tile** with big One UI squircle buttons for **Play/Pause, Next Track, Mute, Lock PC (`Win+L`), and Vol-/Vol+**.
@@ -112,7 +113,8 @@ deadphone-sos/
 │   ├── src/wifi_manager.h         # Nearby 2.4GHz Wi-Fi scanner + Phone Setup Portal (NVS-persisted)
 │   ├── src/spotify_remote.h       # On-demand Wi-Fi Spotify Remote (Now Playing, Devices, Playlists, Liked Songs)
 │   ├── src/usb_hid_tools.h        # Composite USB-C HID Keyboard (2FA Auto-Typer) & PC Macro Pad
-│   ├── src/voice_recorder.h       # ES7210 dual-mic WAV recorder to MicroSD + ES8311 speaker playback & SOS siren
+│   ├── src/sd_file_server.h       # Wireless SD Card File Browser (DEADPHONE-FILES @ 192.168.4.1)
+│   ├── src/voice_recorder.h       # ES7210 dual-mic WAV recorder (16KB PSRAM buffer) + ES8311 playback & siren
 │   ├── wifi_secrets.example.h     # Template for optional keys/wifi_secrets.h
 │   ├── ice_secrets.example.h      # Template for optional keys/ice_secrets.h (personal ICE card)
 │   ├── totp_secrets.example.h     # Template for optional keys/totp_secrets.h (2FA PIN & Base32 keys)
