@@ -36,6 +36,15 @@ static void codecWriteReg(uint8_t addr, uint8_t reg, uint8_t val) {
   Wire.endTransmission();
 }
 
+static void applySpeakerVolume(uint8_t pct) {
+  if (!audioReady) return;
+  if (pct < 20) pct = 20;
+  if (pct > 100) pct = 100;
+  // ES8311 DAC_REG32: 0x70 (~20%) .. 0xF0 (100% clean max without distortion)
+  uint8_t regVal = static_cast<uint8_t>(map(pct, 20, 100, 0x70, 0xF0));
+  codecWriteReg(ES8311_ADDR, 0x32, regVal);
+}
+
 static void initEs8311Speaker() {
   // Clean 16kHz 16-bit I2S slave setup for ES8311 (MCLK = 256 * Fs = 4.096 MHz)
   codecWriteReg(ES8311_ADDR, 0x00, 0x1F);  // Reset
@@ -57,7 +66,7 @@ static void initEs8311Speaker() {
   codecWriteReg(ES8311_ADDR, 0x13, 0x10);  // Enable speaker output
   codecWriteReg(ES8311_ADDR, 0x1C, 0x6A);  // Clean DC-block HPF
   codecWriteReg(ES8311_ADDR, 0x31, 0x00);  // Unmute DAC
-  codecWriteReg(ES8311_ADDR, 0x32, 0xC8);  // DAC volume (~85%, crisp & loud)
+  codecWriteReg(ES8311_ADDR, 0x32, static_cast<uint8_t>(map(spkVolumePct, 20, 100, 0x70, 0xF0)));
   codecWriteReg(ES8311_ADDR, 0x37, 0x08);  // DAC ramp
 }
 
@@ -234,6 +243,7 @@ static void playLastVoiceMemo() {
   if (!f) return;
   f.seek(44);
 
+  applySpeakerVolume(spkVolumePct);
   digitalWrite(PIN_PA_CTRL, HIGH);
   delay(25);
 
@@ -255,6 +265,7 @@ static void playLastVoiceMemo() {
 
 static void playSosSirenBurst() {
   if (!ensureAudioInit()) return;
+  applySpeakerVolume(100);  // Emergency siren always uses max 100% loudness!
   digitalWrite(PIN_PA_CTRL, HIGH);
   delay(15);
   static int16_t buf[256];
@@ -296,37 +307,48 @@ static void drawVoicePage() {
     return;
   }
 
-  // Status Card (y = 35..105, One UI Squircle r = 18)
-  tft.fillRoundRect(10, 35, 220, 70, 18, C_CARD);
-  tft.drawRoundRect(10, 35, 220, 70, 18, voiceRecActive ? C_SOS : C_BORDER);
+  // Status Card (y = 33..91, One UI Squircle r = 16)
+  tft.fillRoundRect(10, 33, 220, 58, 16, C_CARD);
+  tft.drawRoundRect(10, 33, 220, 58, 16, voiceRecActive ? C_SOS : C_BORDER);
   if (voiceRecActive) {
     unsigned long secs = (millis() - voiceStartMs) / 1000;
     char tBuf[20];
     snprintf(tBuf, sizeof(tBuf), "REC  %02lu:%02lu", secs / 60, secs % 60);
-    tft.fillCircle(42, 62, 7, C_SOS);
-    drawCenteredText(tBuf, 130, 68, &FreeSansBold12pt7b, C_SOS);
-    drawCenteredText("16kHz PSRAM -> SD WAV", 120, 92, &FreeSans9pt7b, C_TEXT_DIM);
+    tft.fillCircle(42, 56, 7, C_SOS);
+    drawCenteredText(tBuf, 130, 62, &FreeSansBold12pt7b, C_SOS);
+    drawCenteredText("16kHz PSRAM -> SD WAV", 120, 82, &FreeSans9pt7b, C_TEXT_DIM);
   } else {
-    drawCenteredText("VOICE MEMOS", 120, 64, &FreeSansBold12pt7b, C_WHITE);
-    drawCenteredText(voiceStatusMsg.c_str(), 120, 92, &FreeSans9pt7b, C_CYAN);
+    drawCenteredText("VOICE MEMOS", 120, 57, &FreeSansBold12pt7b, C_WHITE);
+    drawCenteredText(voiceStatusMsg.c_str(), 120, 80, &FreeSans9pt7b, C_CYAN);
   }
 
-  // HUGE Primary Action Pill: [ RECORD MEMO ] / [ STOP & SAVE ] (y = 113..169)
-  tft.fillRoundRect(10, 113, 220, 56, 26, voiceRecActive ? C_SOS : C_SOS_DIM);
-  tft.drawRoundRect(10, 113, 220, 56, 26, C_SOS);
-  drawCenteredText(voiceRecActive ? "STOP & SAVE" : "RECORD MEMO", 120, 147, &FreeSansBold12pt7b, C_WHITE);
+  // Primary Action Pill: [ RECORD MEMO ] / [ STOP & SAVE ] (y = 97..147, 220x50px)
+  tft.fillRoundRect(10, 97, 220, 50, 24, voiceRecActive ? C_SOS : C_SOS_DIM);
+  tft.drawRoundRect(10, 97, 220, 50, 24, C_SOS);
+  drawCenteredText(voiceRecActive ? "STOP & SAVE" : "RECORD MEMO", 120, 128, &FreeSansBold12pt7b, C_WHITE);
 
-  // Bottom 3 Crisp One UI Pills: [ PLAY ] [ SIREN ] [ FILES ] (y = 177..223)
-  tft.fillRoundRect(10, 177, 68, 46, 18, C_CARD);
-  tft.drawRoundRect(10, 177, 68, 46, 18, C_OK_DIM);
-  drawCenteredText("PLAY", 44, 206, &FreeSansBold9pt7b, C_OK);
+  // Speaker Volume Pill Strip: [ - ]  VOL XX%  [ + ] (y = 153..177)
+  tft.fillRoundRect(10, 153, 52, 24, 12, C_CARD);
+  drawCenteredText("-", 36, 170, &FreeSansBold12pt7b, C_WHITE);
 
-  tft.fillRoundRect(86, 177, 68, 46, 18, C_CARD);
-  tft.drawRoundRect(86, 177, 68, 46, 18, C_IDLE_DIM);
-  drawCenteredText("SIREN", 120, 206, &FreeSansBold9pt7b, C_IDLE);
+  char vBuf[16];
+  snprintf(vBuf, sizeof(vBuf), "VOL %u%%", spkVolumePct);
+  drawCenteredText(vBuf, 120, 170, &FreeSansBold9pt7b, C_CYAN);
 
-  tft.fillRoundRect(162, 177, 68, 46, 18, C_GOOGLE);
-  drawCenteredText("FILES", 196, 206, &FreeSansBold9pt7b, C_WHITE);
+  tft.fillRoundRect(178, 153, 52, 24, 12, C_CARD);
+  drawCenteredText("+", 204, 170, &FreeSansBold12pt7b, C_WHITE);
+
+  // Bottom 3 Crisp One UI Pills: [ PLAY ] [ SIREN ] [ FILES ] (y = 183..225)
+  tft.fillRoundRect(10, 183, 68, 42, 18, C_CARD);
+  tft.drawRoundRect(10, 183, 68, 42, 18, C_OK_DIM);
+  drawCenteredText("PLAY", 44, 210, &FreeSansBold9pt7b, C_OK);
+
+  tft.fillRoundRect(86, 183, 68, 42, 18, C_CARD);
+  tft.drawRoundRect(86, 183, 68, 42, 18, C_IDLE_DIM);
+  drawCenteredText("SIREN", 120, 210, &FreeSansBold9pt7b, C_IDLE);
+
+  tft.fillRoundRect(162, 183, 68, 42, 18, C_GOOGLE);
+  drawCenteredText("FILES", 196, 210, &FreeSansBold9pt7b, C_WHITE);
 
   drawTileDots(2, C_SOS);
   flushDisplay();
@@ -341,11 +363,22 @@ static void handleVoiceTouch(int16_t tx, int16_t ty) {
     return;
   }
 
-  if (ty >= 110 && ty <= 172) {
+  if (ty >= 95 && ty <= 149) {
     if (voiceRecActive) stopVoiceRecording();
     else startVoiceRecording();
     drawVoicePage();
-  } else if (ty >= 175 && ty <= 226 && !voiceRecActive) {
+  } else if (ty >= 151 && ty <= 179 && !voiceRecActive) {
+    if (tx < 80) {
+      spkVolumePct = (spkVolumePct > 30) ? (spkVolumePct - 10) : 20;
+    } else if (tx > 160) {
+      spkVolumePct = (spkVolumePct < 90) ? (spkVolumePct + 10) : 100;
+    } else {
+      return;
+    }
+    prefs.putUChar("spkvol", spkVolumePct);
+    applySpeakerVolume(spkVolumePct);
+    drawVoicePage();
+  } else if (ty >= 181 && ty <= 228 && !voiceRecActive) {
     if (tx < 82) {
       voiceStatusMsg = "Playing...";
       drawVoicePage();

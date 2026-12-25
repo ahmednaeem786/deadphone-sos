@@ -186,6 +186,7 @@ static bool sliderDragging        = false;
 // Persistent user settings (saved in NVS via Preferences)
 static Preferences prefs;
 static uint8_t lcdBrightnessPct   = 35;     // Default 35%
+static uint8_t spkVolumePct       = 80;     // Default 80% speaker volume (ES8311 reg 0x32)
 static unsigned long screenTimeoutMs = 8000; // 5s / 8s / 15s
 static bool slideLockEnabled      = true;   // Slide-to-Unlock on wake
 static uint32_t bootId            = 0;      // Persistent monotonic boot counter (NVS)
@@ -1739,6 +1740,7 @@ void setup() {
   prefs.begin("deadphone", false);
   initWifiStore();
   lcdBrightnessPct = prefs.getUChar("bright", 35);
+  spkVolumePct     = prefs.getUChar("spkvol", 80);
   screenTimeoutMs  = prefs.getULong("timeout", 8000);
   slideLockEnabled = prefs.getBool("slidelock", true);
   bootId           = prefs.getULong("boot_id", 0) + 1;
