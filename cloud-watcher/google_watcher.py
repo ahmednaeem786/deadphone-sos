@@ -704,6 +704,34 @@ def start_health_server(port: int) -> None:
                     self._send_bytes(500, "text/plain", str(exc).encode("utf-8"), True)
                 return
 
+            if path == "/ai_chat_stream":
+                if ai_voice is None:
+                    self._send_bytes(503, "text/plain", b"ai_voice module unavailable", True)
+                    return
+                try:
+                    length = int(self.headers.get("Content-Length", "0"))
+                    wav_bytes = self.rfile.read(length) if length > 0 else b""
+                    if len(wav_bytes) < 100:
+                        self._send_bytes(400, "text/plain", b"Audio too short", True)
+                        return
+                    wake_mode = (query.get("wake") or ["0"])[0] == "1"
+                    history = load_history()
+                    latest_loc = history[0] if history else None
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/octet-stream")
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    for frame in ai_voice.stream_voice_turn(
+                        wav_bytes, latest_loc=latest_loc, wake_mode=wake_mode
+                    ):
+                        self.wfile.write(frame)
+                        self.wfile.flush()
+                except BrokenPipeError:
+                    print("  [AI-VOICE] Stream interrupted (barge-in)")
+                except Exception as exc:
+                    print(f"  [AI-VOICE] Stream error: {exc}")
+                return
+
             self._send_bytes(404, "text/plain", b"Not found", True)
 
         def log_message(self, format: str, *args) -> None:  # noqa: A002
