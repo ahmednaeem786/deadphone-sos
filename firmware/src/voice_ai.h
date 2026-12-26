@@ -66,8 +66,8 @@ static void aiQueueLog(const char *msg) {
 
 static void setAiFarFieldMic(bool farField) {
   if (!audioReady) return;
-  // +27dB (0x18) clean headroom for AI (Azure dynaudnorm handles far-field boost); +24dB (0x16) for memos
-  uint8_t gainReg = farField ? 0x18 : 0x16;
+  // +30dB (0x1B) sweet-spot far-field AI pickup (clear across-the-room reach, no close clipping)
+  uint8_t gainReg = farField ? 0x1B : 0x16;
   codecWriteReg(ES7210_ADDR, 0x43, gainReg);
   codecWriteReg(ES7210_ADDR, 0x44, gainReg);
 }
@@ -233,8 +233,8 @@ static bool aiConnectWifi() {
   uint32_t avgRms = (aiTurnRmsCount > 0)
                         ? static_cast<uint32_t>(aiTurnRmsSum / aiTurnRmsCount)
                         : 700;
-  long clampedRms = constrain(static_cast<long>(avgRms), 220L, 1400L);
-  aiAutoVolPct = static_cast<uint8_t>(map(clampedRms, 220L, 1400L, 100L, 45L));
+  long clampedRms = constrain(static_cast<long>(avgRms), 140L, 1500L);
+  aiAutoVolPct = static_cast<uint8_t>(map(clampedRms, 140L, 1500L, 100L, 45L));
   Serial.printf("[AI] Turn avgRMS=%lu -> AutoVol=%u%%\n",
                 static_cast<unsigned long>(avgRms), aiAutoVolPct);
 
@@ -409,8 +409,8 @@ static void aiSendRecordedTurn() {
   uint32_t avgRms = (aiTurnRmsCount > 0)
                         ? static_cast<uint32_t>(aiTurnRmsSum / aiTurnRmsCount)
                         : 700;
-  long clampedRms = constrain(static_cast<long>(avgRms), 220L, 1400L);
-  aiAutoVolPct = static_cast<uint8_t>(map(clampedRms, 220L, 1400L, 100L, 45L));
+  long clampedRms = constrain(static_cast<long>(avgRms), 140L, 1500L);
+  aiAutoVolPct = static_cast<uint8_t>(map(clampedRms, 140L, 1500L, 100L, 45L));
   Serial.printf("[AI] Turn avgRMS=%lu -> AutoVol=%u%%\n",
                 static_cast<unsigned long>(avgRms), aiAutoVolPct);
 
@@ -570,8 +570,8 @@ static void aiAudioTask(void *param) {
     aiLiveRms = rms;
 
     unsigned long now = millis();
-    float triggerThresh = max(aiNoiseFloor * 1.85f, 115.0f);
-    float silenceThresh = max(aiNoiseFloor * 1.25f, 80.0f);
+    float triggerThresh = max(aiNoiseFloor * 1.85f, 65.0f);
+    float silenceThresh = max(aiNoiseFloor * 1.25f, 50.0f);
 
     static unsigned long lastVadDbgMs = 0;
     if (now - lastVadDbgMs >= 1500) {
@@ -619,7 +619,7 @@ static void aiAudioTask(void *param) {
           float capped = min<float>(static_cast<float>(rms), aiNoiseFloor * 1.35f);
           aiNoiseFloor = aiNoiseFloor * 0.985f + capped * 0.015f;
         }
-        if (aiNoiseFloor < 35.0f) aiNoiseFloor = 35.0f;
+        if (aiNoiseFloor < 25.0f) aiNoiseFloor = 25.0f;
         if (aiNoiseFloor > 420.0f) aiNoiseFloor = 420.0f;
       }
     } else if (aiState == AI_RECORDING) {
