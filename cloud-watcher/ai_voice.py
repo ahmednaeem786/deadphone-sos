@@ -334,8 +334,8 @@ def _call_gemini_audio(wav_bytes: bytes, latest_loc: dict | None = None) -> str:
     return _call_gemini_text_or_audio(clean_wav, transcript, latest_loc=latest_loc)
 
 
-async def _synth_mp3(text: str) -> bytes:
-    comm = edge_tts.Communicate(text, TTS_VOICE, rate="+0%")
+async def _synth_mp3(text: str, voice: str) -> bytes:
+    comm = edge_tts.Communicate(text, voice, rate="+0%")
     chunks = []
     async for chunk in comm.stream():
         if chunk["type"] == "audio":
@@ -345,7 +345,15 @@ async def _synth_mp3(text: str) -> bytes:
 
 def synthesize_pcm_16k(text: str) -> bytes:
     """Convert reply text to crisp 16 kHz 16-bit mono PCM tuned for micro-speakers."""
-    mp3_bytes = asyncio.run(_synth_mp3(text))
+    mp3_bytes = b""
+    voices = list(dict.fromkeys([TTS_VOICE, "en-US-GuyNeural", "en-US-AriaNeural"]))
+    for v in voices:
+        try:
+            mp3_bytes = asyncio.run(_synth_mp3(text, v))
+            if mp3_bytes:
+                break
+        except Exception as exc:
+            print(f"  [AI-VOICE] TTS retry ({v}): {str(exc)[:90]}")
     if not mp3_bytes:
         return b""
     proc = subprocess.run(
