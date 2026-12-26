@@ -396,8 +396,8 @@ static void aiPlayReplyPcm(const uint8_t *pcmData, size_t pcmLen) {
 }
 
 static void aiSendRecordedTurn() {
-  // Require at least ~200ms of real speech frames (12 x 16ms) so desk taps/coughs never hit the API
-  if (aiRecBytes < 12000 || aiTurnRmsCount < 12) {
+  // Require at least ~100ms of speech frames (6 x 16ms) so single clicks don't hit the API
+  if (aiRecBytes < 8000 || aiTurnRmsCount < 6) {
     aiPreRollPos   = 0;
     aiPreRollFull  = false;
     aiVoiceHits    = 0;
@@ -570,8 +570,15 @@ static void aiAudioTask(void *param) {
     aiLiveRms = rms;
 
     unsigned long now = millis();
-    float triggerThresh = max(aiNoiseFloor * 2.1f, 155.0f);
-    float silenceThresh = max(aiNoiseFloor * 1.30f, 95.0f);
+    float triggerThresh = max(aiNoiseFloor * 1.85f, 115.0f);
+    float silenceThresh = max(aiNoiseFloor * 1.25f, 80.0f);
+
+    static unsigned long lastVadDbgMs = 0;
+    if (now - lastVadDbgMs >= 1500) {
+      lastVadDbgMs = now;
+      Serial.printf("[AI-VAD] st=%u rms=%u floor=%.0f trig=%.0f hits=%u\n",
+                    static_cast<unsigned>(aiState), rms, aiNoiseFloor, triggerThresh, aiVoiceHits);
+    }
 
     if (aiState == AI_LISTENING) {
       size_t chunkBytes = frames * 2;
@@ -585,7 +592,7 @@ static void aiAudioTask(void *param) {
 
       if (rms > triggerThresh) {
         aiVoiceHits++;
-        if (aiVoiceHits >= 6) {  // 6 x 16ms = 96ms steady voice (ignores clicks & key taps)
+        if (aiVoiceHits >= 3) {  // 3 x 16ms = 48ms voice lock-on (survives consonant dips!)
           aiRecBytes = 0;
           if (aiPreRollFull) {
             size_t tail = AI_PREROLL_BYTES - aiPreRollPos;
@@ -605,7 +612,7 @@ static void aiAudioTask(void *param) {
           aiUiDirty = true;
         }
       } else {
-        aiVoiceHits = 0;
+        if (aiVoiceHits > 0) aiVoiceHits--;  // Leaky decay so syllable dips don't reset lock-on!
         if (static_cast<float>(rms) < aiNoiseFloor) {
           aiNoiseFloor = aiNoiseFloor * 0.85f + static_cast<float>(rms) * 0.15f;
         } else {
