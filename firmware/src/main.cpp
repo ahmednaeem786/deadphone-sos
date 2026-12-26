@@ -230,9 +230,14 @@ static void stopBle();
 // ---------------------------------------------------------------------------
 static uint32_t lastBatMvSample   = 0;
 static bool     batRisingFlag     = false;
+static bool     wokeFromLowBat    = false;
 
 static uint32_t readBatteryMv() {
-  uint32_t rawMv = analogReadMilliVolts(PIN_BAT_ADC);
+  uint32_t sum = 0;
+  for (int i = 0; i < 8; i++) {
+    sum += analogReadMilliVolts(PIN_BAT_ADC);
+  }
+  uint32_t rawMv = sum / 8;
   if (rawMv < 500) return 0;
   return (rawMv < 1500) ? (rawMv * 3) : (rawMv * 2);
 }
@@ -244,8 +249,8 @@ static int readBatteryPercent() {
   int mv = static_cast<int>(batMv);
   if (digitalRead(PIN_CHG_STAT) == LOW) mv -= 95;
 
-  // 11-point LiPo discharge curve calibrated from real 18.2h MicroSD discharge log (3520-4080mV)
-  static const int16_t kMv[11]  = { 3520, 3560, 3600, 3650, 3700, 3760, 3830, 3900, 3970, 4030, 4080 };
+  // 11-point LiPo discharge curve calibrated from real MicroSD logs with anti-brownout sag margin
+  static const int16_t kMv[11]  = { 3545, 3580, 3615, 3660, 3710, 3765, 3830, 3900, 3970, 4030, 4080 };
   static const int8_t  kPct[11] = {    0,    5,   10,   20,   30,   40,   50,   65,   80,   90,  100 };
 
   if (mv <= kMv[0]) return 0;
@@ -294,7 +299,12 @@ static void applyBacklight(bool on) {
   if (!on) {
     analogWrite(PIN_LCD_BL, 0);
   } else {
-    uint8_t pwm = static_cast<uint8_t>(map(lcdBrightnessPct, 0, 100, 0, 255));
+    uint8_t effPct = lcdBrightnessPct;
+    int pct = readBatteryPercent();
+    if (pct >= 0 && pct <= 12 && !isCharging() && effPct > 25) {
+      effPct = 25;  // Low-battery power saver caps backlight to prevent voltage sag
+    }
+    uint8_t pwm = static_cast<uint8_t>(map(effPct, 0, 100, 0, 255));
     if (pwm < 15) pwm = 15;
     analogWrite(PIN_LCD_BL, pwm);
   }
@@ -304,12 +314,15 @@ static void setScreen(bool on) {
   screenOn = on;
   if (on) {
     setCpuFrequencyMhz(160);
+    lcd.enableSleep(false);
+    delay(5);
     applyBacklight(true);
     lastUiTouch = millis();
   } else {
     applyBacklight(false);
-    if (currentMode == MODE_TAG || currentMode == MODE_IDLE) {
-      setCpuFrequencyMhz(80);  // Half clock for multi-day TAG / IDLE battery life
+    lcd.enableSleep(true);  // ST7789 hardware SLPIN cuts display controller draw
+    if (currentMode != MODE_SOS) {
+      setCpuFrequencyMhz(80);  // 80MHz idle clock across OK / TAG / IDLE for longer battery life
     }
   }
 }
@@ -1819,6 +1832,7 @@ void setup() {
            static_cast<unsigned long>(ESP.getFreePsram() / 1024),
            tpErr == 0 ? "OK" : "ERR");
   if (esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_EXT0) {
+    wokeFromLowBat = true;
     logEvent("[WAKE] Resumed from 5% Clock-Reserve Deep Sleep (RTC preserved)");
   }
   logEvent(bootMsg);
@@ -1959,9 +1973,12 @@ void loop() {
     if (screenOn) drawStatusHeader(true);
 
     // Debounced 5% low-battery guard (2 consecutive 15s checks while NOT charging)
+    // Gives a 2-minute grace window after waking from low-bat deep sleep (unless <= 2% critical)
     static uint8_t lowBatStrikes = 0;
     int pct = readBatteryPercent();
-    if (pct >= 0 && pct <= 5 && !isCharging()) {
+    bool inGrace = wokeFromLowBat && (millis() < 120000UL);
+    bool shouldReserve = (pct >= 0 && !isCharging()) && (pct <= 2 || (pct <= 5 && !inGrace));
+    if (shouldReserve) {
       lowBatStrikes++;
       if (lowBatStrikes >= 2) {
         enterClockReserveDeepSleep();

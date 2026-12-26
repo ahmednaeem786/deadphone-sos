@@ -262,7 +262,7 @@ static void stopAiChat() {
   if (aiState != AI_IDLE) logEvent("[AI] Session ended");
   aiState = AI_IDLE;
   setAiFarFieldMic(false);
-  digitalWrite(PIN_PA_CTRL, LOW);
+  sleepAudioCodecs();
   if (aiWifiReady) {
     WiFi.disconnect(true);
     WiFi.mode(WIFI_OFF);

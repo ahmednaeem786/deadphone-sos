@@ -20,6 +20,7 @@ static constexpr size_t  VOICE_STAGE_CAP = 16384;  // 16KB PSRAM staging buffer 
 
 static I2SClass      audioI2s;
 static bool          audioReady      = false;
+static bool          audioSleeping   = false;
 static bool          voiceRecActive  = false;
 static File          voiceFile;
 static uint8_t      *voiceStageBuf   = nullptr;
@@ -97,8 +98,31 @@ static void initEs7210Mic() {
   codecWriteReg(ES7210_ADDR, 0x01, 0x00);  // Start clocks
 }
 
+static void sleepAudioCodecs() {
+  if (!audioReady || audioSleeping) return;
+  digitalWrite(PIN_PA_CTRL, LOW);
+  // Power down ES8311 DAC/output/analog
+  codecWriteReg(ES8311_ADDR, 0x13, 0x00);
+  codecWriteReg(ES8311_ADDR, 0x12, 0x02);
+  codecWriteReg(ES8311_ADDR, 0x0D, 0xFC);
+  codecWriteReg(ES8311_ADDR, 0x00, 0x00);
+  // Power down ES7210 mic PGA/ADC/clocks
+  codecWriteReg(ES7210_ADDR, 0x47, 0x00);
+  codecWriteReg(ES7210_ADDR, 0x48, 0x00);
+  codecWriteReg(ES7210_ADDR, 0x40, 0xC0);
+  codecWriteReg(ES7210_ADDR, 0x01, 0x3F);
+  audioSleeping = true;
+}
+
 static bool ensureAudioInit() {
-  if (audioReady) return true;
+  if (audioReady) {
+    if (audioSleeping) {
+      initEs8311Speaker();
+      initEs7210Mic();
+      audioSleeping = false;
+    }
+    return true;
+  }
   pinMode(PIN_PA_CTRL, OUTPUT);
   digitalWrite(PIN_PA_CTRL, LOW);
 
@@ -114,6 +138,7 @@ static bool ensureAudioInit() {
   initEs8311Speaker();
   initEs7210Mic();
   audioReady = true;
+  audioSleeping = false;
   Serial.println("[AUDIO] ES8311 + ES7210 + I2S 16kHz ready!");
   return true;
 }
@@ -201,6 +226,7 @@ static void stopVoiceRecording() {
   snprintf(msg, sizeof(msg), "Saved %lus (%luKB)", secs, static_cast<unsigned long>(voiceDataBytes / 1024));
   voiceStatusMsg = msg;
   logEvent(("[VOICE] Saved " + lastVoicePath + " (" + String(secs) + "s)").c_str());
+  sleepAudioCodecs();
 }
 
 static void serviceVoiceRecording() {
@@ -266,6 +292,7 @@ static void playLastVoiceMemo() {
   }
   f.close();
   digitalWrite(PIN_PA_CTRL, LOW);
+  sleepAudioCodecs();
   voiceStatusMsg = "Playback done";
 }
 
@@ -291,6 +318,7 @@ static void playSosSirenBurst() {
     }
   }
   digitalWrite(PIN_PA_CTRL, LOW);
+  sleepAudioCodecs();
   voiceStatusMsg = "SOS Siren burst OK";
 }
 

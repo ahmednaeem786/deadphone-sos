@@ -187,7 +187,9 @@ pio run -d firmware -t upload --upload-port COM8
 - [x] **Offline Voice Recorder + Wireless SD File Browser** — `ES7210`/`ES8311` WAV memos + `DEADPHONE-FILES` web drive
 - [x] **Always-On Desk Companion Continuous Voice AI** — Groq Whisper + Gemini 2.5 Flash + live GPS weather + distance-adaptive speaker volume
 - [x] **End-to-End Soak-Test Telemetry** — crash-safe MicroSD CSV + 25 MB Azure rotating log viewer
-- [ ] **Auto Fall / Impact SOS + Pedometer (`QMI8658` 6-axis IMU @ `0x6B`)** — 15s cancel countdown on hard impact + motion-adaptive BLE interval
+- [x] **Smart Power Management & Software BMS** — power down `ES8311`/`ES7210` codecs when idle, 80 MHz CPU scaling + `ST7789` `SLPIN` across all screen-off modes, 2-min low-bat wake grace window, and `8×` smoothed battery ADC
+- [ ] **Core 0 FreeRTOS Audio Task + Streaming TTS** — 0 ms UI blocking and ~0.8s first-word playback latency
+- [ ] **Hardware AEC (`MIC3` loopback) + Local Wake Word (`ESP-SR`)** — interrupt AI mid-sentence and ignore background room chatter
 - [ ] **Oracle Always Free VPS Backup** — secondary forever-free always-on Ubuntu VM option
 
 ---
