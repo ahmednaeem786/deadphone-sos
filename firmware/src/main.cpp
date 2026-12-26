@@ -287,8 +287,11 @@ static bool readTouch(int16_t &x, int16_t &y) {
   uint8_t yl = Wire.read();
 
   if (fingers == 0 || fingers > 2) return false;
-  x = 239 - (((xh & 0x0F) << 8) | xl);
-  y = 239 - (((yh & 0x0F) << 8) | yl);
+  int16_t rx = ((xh & 0x0F) << 8) | xl;
+  int16_t ry = ((yh & 0x0F) << 8) | yl;
+  // Matches lcd.setRotation(1) (90-deg clockwise from base 180-deg touch orientation)
+  x = 239 - ry;
+  y = rx;
   return true;
 }
 
@@ -1812,7 +1815,7 @@ void setup() {
   // Init ST7789 240x240 IPS LCD @ 80MHz SPI + PSRAM double-buffers for 60FPS One UI animations
   spiLcd.begin(PIN_LCD_SCLK, -1, PIN_LCD_MOSI, PIN_LCD_CS);
   lcd.init(240, 240);
-  lcd.setRotation(0);
+  lcd.setRotation(1);  // Rotated 90° clockwise (to the right) for desk stand orientation
   lcd.setSPISpeed(80000000);
   fb = new GFXcanvas16(240, 240);
   if (fb) fb->fillScreen(C_BG);
