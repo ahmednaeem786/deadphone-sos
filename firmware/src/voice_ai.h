@@ -1,7 +1,9 @@
 #pragma once
-// Continuous Hands-Free Desk Companion Voice AI (Gemini 2.5 Flash + Google Search + Neural TTS)
-// Always-On Desk Mode while on Tile 2 (auto-sleep/lock paused; resumes immediately on any other tile!)
-// Far-field ES7210 dual-mic (+33dB) + Adaptive Room Noise Floor VAD + 0.4s Pre-Roll PSRAM Ring Buffer
+// Continuous Hands-Free Desk Companion Voice AI
+// Powered by Espressif ESP-SR AFE (Dual-Mic Beamforming + Noise Suppression + WebRTC Spectral VAD + AGC)
+// + Groq Whisper Large v3 Turbo + Gemini 2.5 Flash + Streaming Neural TTS on Azure VM
+
+#include <esp_afe_sr_models.h>
 
 #if __has_include("ai_secrets.h")
   #include "ai_secrets.h"
@@ -31,6 +33,12 @@ static volatile bool    aiAbortPlayback = false;
 static volatile bool    aiForceSend    = false;
 static volatile bool    aiUiDirty      = false;
 static TaskHandle_t     aiTaskHandle   = nullptr;
+static TaskHandle_t     aiFeedHandle   = nullptr;
+static const esp_afe_sr_iface_t *aiAfeIface = nullptr;
+static esp_afe_sr_data_t        *aiAfeData  = nullptr;
+static int              aiAfeFeedChunk = 0;
+static float            aiTurnDbfsSum  = 0.0f;
+static uint32_t         aiTurnDbfsCnt  = 0;
 static char             aiPendingLog[128] = {0};
 static volatile bool    aiHasPendingLog = false;
 static uint8_t         *aiPreRollBuf   = nullptr;
@@ -230,13 +238,23 @@ static bool aiConnectWifi() {
   stopSdFilesAp();
 
   // Adaptive speaker volume: quiet/far mic input -> louder reply; close/loud mic input -> gentler reply
-  uint32_t avgRms = (aiTurnRmsCount > 0)
-                        ? static_cast<uint32_t>(aiTurnRmsSum / aiTurnRmsCount)
-                        : 700;
-  long clampedRms = constrain(static_cast<long>(avgRms), 140L, 1500L);
-  aiAutoVolPct = static_cast<uint8_t>(map(clampedRms, 140L, 1500L, 100L, 45L));
-  Serial.printf("[AI] Turn avgRMS=%lu -> AutoVol=%u%%\n",
-                static_cast<unsigned long>(avgRms), aiAutoVolPct);
+  uint32_t avgRms = 700;
+  if (aiTurnDbfsCnt > 0) {
+    // Pre-AGC dBFS from ESP-SR AFE: -46 dBFS (far across room) -> 100%, -20 dBFS (close) -> 45%
+    float avgDb = aiTurnDbfsSum / static_cast<float>(aiTurnDbfsCnt);
+    long clampedDb = constrain(static_cast<long>(avgDb), -46L, -20L);
+    aiAutoVolPct = static_cast<uint8_t>(map(clampedDb, -46L, -20L, 100L, 45L));
+    avgRms = static_cast<uint32_t>(constrain(static_cast<long>(avgDb + 60.0f), 0L, 60L));
+    Serial.printf("[AI-AFE] Turn avg=%.1fdBFS -> AutoVol=%u%%\n", avgDb, aiAutoVolPct);
+  } else {
+    avgRms = (aiTurnRmsCount > 0)
+                 ? static_cast<uint32_t>(aiTurnRmsSum / aiTurnRmsCount)
+                 : 700;
+    long clampedRms = constrain(static_cast<long>(avgRms), 140L, 1500L);
+    aiAutoVolPct = static_cast<uint8_t>(map(clampedRms, 140L, 1500L, 100L, 45L));
+    Serial.printf("[AI] Turn avgRMS=%lu -> AutoVol=%u%%\n",
+                  static_cast<unsigned long>(avgRms), aiAutoVolPct);
+  }
 
   aiState = AI_THINKING;
   aiLastReply = "Connecting Wi-Fi...";
@@ -282,14 +300,54 @@ static bool aiConnectWifi() {
 }
 
 static void aiAudioTask(void *param);
+static void aiFeedTask(void *param);
+
+static bool ensureAiAfeInit() {
+  if (aiAfeData != nullptr) return true;
+  afe_config_t *cfg = afe_config_init("MM", nullptr, AFE_TYPE_SR, AFE_MODE_LOW_COST);
+  if (!cfg) return false;
+  cfg->aec_init                = false;
+  cfg->se_init                 = true;   // Dual-mic BSS beamforming (MIC1 + MIC2)
+  cfg->ns_init                 = true;   // Hardware noise suppression
+  cfg->afe_ns_mode             = AFE_NS_MODE_WEBRTC;
+  cfg->vad_init                = true;   // Real WebRTC spectral human-speech VAD
+  cfg->vad_mode                = VAD_MODE_2;
+  cfg->vad_model_name          = nullptr;
+  cfg->vad_min_speech_ms       = 96;
+  cfg->vad_min_noise_ms        = 1350;
+  cfg->vad_delay_ms            = 256;
+  cfg->wakenet_init            = false;
+  cfg->agc_init                = true;   // Far-field hardware AGC
+  cfg->agc_mode                = AFE_AGC_MODE_WEBRTC;
+  cfg->agc_compression_gain_db = 15;
+  cfg->agc_target_level_dbfs   = 3;
+  cfg->afe_perferred_core      = 0;
+  cfg->afe_perferred_priority  = 2;
+  cfg->memory_alloc_mode       = AFE_MEMORY_ALLOC_MORE_PSRAM;
+  cfg = afe_config_check(cfg);
+
+  aiAfeIface = esp_afe_handle_from_config(cfg);
+  if (aiAfeIface) {
+    aiAfeData = aiAfeIface->create_from_config(cfg);
+  }
+  afe_config_free(cfg);
+  if (!aiAfeData) {
+    Serial.println("[AI-AFE] Init failed -> falling back to HPF VAD");
+    return false;
+  }
+  aiAfeFeedChunk = aiAfeIface->get_feed_chunksize(aiAfeData);
+  Serial.printf("[AI-AFE] ESP-SR Dual-Mic Beamforming + WebRTC VAD + AGC READY (chunk=%d)\n",
+                aiAfeFeedChunk);
+  return true;
+}
 
 static void stopAiChat() {
-  bool wasActive = (aiState != AI_IDLE || aiTaskHandle != nullptr);
+  bool wasActive = (aiState != AI_IDLE || aiTaskHandle != nullptr || aiFeedHandle != nullptr);
   aiTaskStop = true;
   aiAbortPlayback = true;
   aiState = AI_IDLE;
   unsigned long t0 = millis();
-  while (aiTaskHandle != nullptr && millis() - t0 < 800) {
+  while ((aiTaskHandle != nullptr || aiFeedHandle != nullptr) && millis() - t0 < 1000) {
     delay(10);
   }
   if (wasActive) logEvent("[AI] Session ended");
@@ -335,7 +393,8 @@ static void startAiChat() {
     drawAiPage();
     return;
   }
-  logEvent("[AI] Session started");
+  bool afeOk = ensureAiAfeInit();
+  logEvent(afeOk ? "[AI] Session started (ESP-SR AFE)" : "[AI] Session started");
   setAiFarFieldMic(true);
   aiPreRollPos    = 0;
   aiPreRollFull   = false;
@@ -343,6 +402,8 @@ static void startAiChat() {
   aiNoiseFloor    = 90.0f;
   aiVadHpPrevIn   = 0.0f;
   aiVadHpPrevOut  = 0.0f;
+  aiTurnDbfsSum   = 0.0f;
+  aiTurnDbfsCnt   = 0;
   aiTaskStop      = false;
   aiAbortPlayback = false;
   aiForceSend     = false;
@@ -352,6 +413,9 @@ static void startAiChat() {
   aiState         = AI_LISTENING;
   aiNextBlinkMs   = millis() + 2800;
   drawAiPage();
+  if (afeOk && aiFeedHandle == nullptr) {
+    xTaskCreatePinnedToCore(aiFeedTask, "ai_feed", 4096, nullptr, 3, &aiFeedHandle, 0);
+  }
   if (aiTaskHandle == nullptr) {
     xTaskCreatePinnedToCore(aiAudioTask, "ai_audio", 8192, nullptr, 2, &aiTaskHandle, 0);
   }
@@ -406,13 +470,23 @@ static void aiSendRecordedTurn() {
     return;
   }
   // Adaptive speaker volume: quiet/far mic input -> louder reply; close/loud mic input -> gentler reply
-  uint32_t avgRms = (aiTurnRmsCount > 0)
-                        ? static_cast<uint32_t>(aiTurnRmsSum / aiTurnRmsCount)
-                        : 700;
-  long clampedRms = constrain(static_cast<long>(avgRms), 140L, 1500L);
-  aiAutoVolPct = static_cast<uint8_t>(map(clampedRms, 140L, 1500L, 100L, 45L));
-  Serial.printf("[AI] Turn avgRMS=%lu -> AutoVol=%u%%\n",
-                static_cast<unsigned long>(avgRms), aiAutoVolPct);
+  uint32_t avgRms = 700;
+  if (aiTurnDbfsCnt > 0) {
+    // Pre-AGC dBFS from ESP-SR AFE: -46 dBFS (far across room) -> 100%, -20 dBFS (close) -> 45%
+    float avgDb = aiTurnDbfsSum / static_cast<float>(aiTurnDbfsCnt);
+    long clampedDb = constrain(static_cast<long>(avgDb), -46L, -20L);
+    aiAutoVolPct = static_cast<uint8_t>(map(clampedDb, -46L, -20L, 100L, 45L));
+    avgRms = static_cast<uint32_t>(constrain(static_cast<long>(avgDb + 60.0f), 0L, 60L));
+    Serial.printf("[AI-AFE] Turn avg=%.1fdBFS -> AutoVol=%u%%\n", avgDb, aiAutoVolPct);
+  } else {
+    avgRms = (aiTurnRmsCount > 0)
+                 ? static_cast<uint32_t>(aiTurnRmsSum / aiTurnRmsCount)
+                 : 700;
+    long clampedRms = constrain(static_cast<long>(avgRms), 140L, 1500L);
+    aiAutoVolPct = static_cast<uint8_t>(map(clampedRms, 140L, 1500L, 100L, 45L));
+    Serial.printf("[AI] Turn avgRMS=%lu -> AutoVol=%u%%\n",
+                  static_cast<unsigned long>(avgRms), aiAutoVolPct);
+  }
 
   aiState = AI_THINKING;
   aiStageText = "SENDING AUDIO...";
@@ -531,8 +605,115 @@ static void aiSendRecordedTurn() {
   }
 }
 
+static void aiFeedTask(void *param) {
+  (void)param;
+  int chunk = (aiAfeFeedChunk > 0 && aiAfeFeedChunk <= 1024) ? aiAfeFeedChunk : 512;
+  int16_t *stereoBuf = static_cast<int16_t *>(ps_malloc(chunk * 2 * sizeof(int16_t)));
+  if (!stereoBuf) {
+    aiFeedHandle = nullptr;
+    vTaskDelete(nullptr);
+    return;
+  }
+  while (!aiTaskStop) {
+    if ((aiState == AI_LISTENING || aiState == AI_RECORDING) && aiAfeData && aiAfeIface) {
+      size_t need = static_cast<size_t>(chunk) * 4;
+      size_t got = audioI2s.readBytes(reinterpret_cast<char *>(stereoBuf), need);
+      if (got == need) {
+        aiAfeIface->feed(aiAfeData, stereoBuf);
+      } else {
+        vTaskDelay(pdMS_TO_TICKS(5));
+      }
+    } else {
+      vTaskDelay(pdMS_TO_TICKS(20));
+    }
+  }
+  free(stereoBuf);
+  aiFeedHandle = nullptr;
+  vTaskDelete(nullptr);
+}
+
 static void aiAudioTask(void *param) {
   (void)param;
+  if (aiAfeData && aiAfeIface) {
+    aiAfeIface->reset_buffer(aiAfeData);
+    while (!aiTaskStop) {
+      if (aiState != AI_LISTENING && aiState != AI_RECORDING) {
+        vTaskDelay(pdMS_TO_TICKS(20));
+        continue;
+      }
+      afe_fetch_result_t *res = aiAfeIface->fetch_with_delay(aiAfeData, pdMS_TO_TICKS(80));
+      if (!res || res->ret_value == ESP_FAIL || !res->data || res->data_size <= 0) {
+        continue;
+      }
+
+      // Compute visual RMS for equalizer bars
+      size_t nSamp = static_cast<size_t>(res->data_size) / 2;
+      uint64_t sq = 0;
+      for (size_t i = 0; i < nSamp; i++) {
+        int32_t v = res->data[i];
+        sq += static_cast<uint64_t>(v * v);
+      }
+      uint16_t rms = static_cast<uint16_t>(sqrtf(static_cast<float>(sq) / max<size_t>(1, nSamp)));
+      aiLiveRms = rms;
+
+      unsigned long now = millis();
+      bool isSpeech = (res->vad_state == VAD_SPEECH);
+
+      static unsigned long lastAfeDbgMs = 0;
+      if (now - lastAfeDbgMs >= 2000) {
+        lastAfeDbgMs = now;
+        Serial.printf("[AI-AFE] st=%u vad=%d vol=%.1fdBFS rms=%u\n",
+                      static_cast<unsigned>(aiState), isSpeech ? 1 : 0, res->data_volume, rms);
+      }
+
+      if (aiState == AI_LISTENING) {
+        if (isSpeech) {
+          aiRecBytes = 0;
+          if (res->vad_cache && res->vad_cache_size > 0) {
+            size_t cLen = min<size_t>(static_cast<size_t>(res->vad_cache_size), AI_MAX_PCM_BYTES);
+            memcpy(aiWavBuf + 44, res->vad_cache, cLen);
+            aiRecBytes = cLen;
+          }
+          size_t dLen = min<size_t>(static_cast<size_t>(res->data_size), AI_MAX_PCM_BYTES - aiRecBytes);
+          memcpy(aiWavBuf + 44 + aiRecBytes, res->data, dLen);
+          aiRecBytes += dLen;
+
+          aiTurnRmsSum   = rms;
+          aiTurnRmsCount = 1;
+          aiTurnDbfsSum  = res->data_volume;
+          aiTurnDbfsCnt  = 1;
+          aiRecStartMs   = now;
+          aiLastSpeechMs = now;
+          aiForceSend    = false;
+          aiState        = AI_RECORDING;
+          aiUiDirty      = true;
+        }
+      } else if (aiState == AI_RECORDING) {
+        size_t dLen = min<size_t>(static_cast<size_t>(res->data_size), AI_MAX_PCM_BYTES - aiRecBytes);
+        if (dLen > 0) {
+          memcpy(aiWavBuf + 44 + aiRecBytes, res->data, dLen);
+          aiRecBytes += dLen;
+        }
+        if (isSpeech) {
+          aiLastSpeechMs = now;
+          aiTurnRmsSum  += rms;
+          aiTurnRmsCount++;
+          aiTurnDbfsSum += res->data_volume;
+          aiTurnDbfsCnt++;
+        }
+        if (aiForceSend ||
+            (!isSpeech && aiRecBytes >= 12000 && (now - aiLastSpeechMs >= 1350)) ||
+            aiRecBytes >= AI_MAX_PCM_BYTES - 2048) {
+          aiSendRecordedTurn();
+          if (aiAfeData && aiAfeIface) aiAfeIface->reset_buffer(aiAfeData);
+        }
+      }
+    }
+    aiTaskHandle = nullptr;
+    vTaskDelete(nullptr);
+    return;
+  }
+
   static int16_t rawStereo[512];
   static int16_t monoChunk[256];
 

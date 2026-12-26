@@ -188,7 +188,7 @@ pio run -d firmware -t upload --upload-port COM8
 - [x] **Always-On Desk Companion Continuous Voice AI** — Groq Whisper + Gemini 2.5 Flash + live GPS weather + distance-adaptive speaker volume
 - [x] **End-to-End Soak-Test Telemetry** — crash-safe MicroSD CSV + 25 MB Azure rotating log viewer
 - [x] **Smart Power Management & Software BMS** — power down `ES8311`/`ES7210` codecs when idle, 80 MHz CPU scaling + `ST7789` `SLPIN` across all screen-off modes, 2-min low-bat wake grace window, and `8×` smoothed battery ADC
-- [x] **Core 0 FreeRTOS Audio Task + Live-Synced Streaming TTS & Barge-In** — 0 ms UI blocking on Core 1, real-time backend stage sync (`CLEANING` → `TRANSCRIBING` → `You: ...` → `THINKING` → `GENERATING VOICE`), sentence-by-sentence streaming playback, and instant tap-to-send / tap-to-interrupt
+- [x] **ESP-SR Dual-Mic Beamforming + WebRTC Spectral VAD + Hardware AGC** — runs Espressif's `esp_afe_sr` audio front-end (`MM` dual-mic BSS, noise suppression, spectral human-speech VAD with built-in pre-roll cache, and +15 dB far-field AGC) on Core 0 alongside live-synced streaming TTS & tap-to-interrupt
 
 ---
 
