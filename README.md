@@ -188,7 +188,7 @@ pio run -d firmware -t upload --upload-port COM8
 - [x] **Always-On Desk Companion Continuous Voice AI** — Groq Whisper + Gemini 2.5 Flash + live GPS weather + distance-adaptive speaker volume
 - [x] **End-to-End Soak-Test Telemetry** — crash-safe MicroSD CSV + 25 MB Azure rotating log viewer
 - [x] **Smart Power Management & Software BMS** — power down `ES8311`/`ES7210` codecs when idle, 80 MHz CPU scaling + `ST7789` `SLPIN` across all screen-off modes, 2-min low-bat wake grace window, and `8×` smoothed battery ADC
-- [x] **Core 0 FreeRTOS Audio Task + Streaming TTS + Barge-In & Wake-Word Gate** — 0 ms UI blocking on Core 1, sentence-by-sentence streaming playback (`/ai_chat_stream`), instant mid-sentence interrupt, and 1-tap `WAKE WORD: ON/OFF` mode (`"Hey Gemini"` / `"Jarvis"`)
+- [x] **Core 0 FreeRTOS Audio Task + Live-Synced Streaming TTS & Barge-In** — 0 ms UI blocking on Core 1, real-time backend stage sync (`CLEANING` → `TRANSCRIBING` → `You: ...` → `THINKING` → `GENERATING VOICE`), sentence-by-sentence streaming playback, and instant tap-to-send / tap-to-interrupt
 
 ---
 

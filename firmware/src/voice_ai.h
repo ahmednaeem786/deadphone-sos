@@ -26,10 +26,9 @@ static constexpr size_t AI_MAX_RX_BYTES  = 800000;  // ~25s Neural TTS reply PCM
 
 static volatile AiState aiState        = AI_IDLE;
 static bool             aiWifiReady    = false;
-static bool             aiWakeWordMode = false;
-static bool             aiWakeLoaded   = false;
 static volatile bool    aiTaskStop     = false;
 static volatile bool    aiAbortPlayback = false;
+static volatile bool    aiForceSend    = false;
 static volatile bool    aiUiDirty      = false;
 static TaskHandle_t     aiTaskHandle   = nullptr;
 static char             aiPendingLog[128] = {0};
@@ -49,11 +48,14 @@ static uint64_t         aiTurnRmsSum   = 0;
 static uint32_t         aiTurnRmsCount = 0;
 static volatile uint8_t aiAutoVolPct   = 70;
 static uint8_t          aiVoiceHits    = 0;
+static unsigned long    aiRecStartMs   = 0;
 static unsigned long    aiLastSpeechMs = 0;
 static unsigned long    aiAnimMs       = 0;
 static unsigned long    aiNextBlinkMs  = 0;
 static bool             aiBlinking     = false;
 static uint8_t          aiThinkFrame   = 0;
+static String           aiStageText    = "SENDING AUDIO...";
+static String           aiHeardText    = "";
 static String           aiLastReply    = "Tap START to wake me up!";
 
 static void aiQueueLog(const char *msg) {
@@ -164,23 +166,13 @@ static void drawAiPage() {
   drawStatusHeader();
 
   if (aiState == AI_IDLE) {
-    if (!aiWakeLoaded) {
-      aiWakeWordMode = prefs.getBool("aiwake", false);
-      aiWakeLoaded = true;
-    }
-    // Expressive Always-On Desk Companion Face!
-    drawAiFace(C_CYAN, aiBlinking ? 6 : 36, 0, false);
-    drawCenteredText("GEMINI DESK AI", 120, 126, &FreeSansBold9pt7b, C_WHITE);
-    drawCenteredText(aiWakeWordMode ? "Say 'Hey Gemini' / 'Jarvis'" : "Always-on · Hands-free",
-                     120, 142, &FreeSans9pt7b, C_TEXT_DIM);
+    // Clean, minimal Always-On Desk Companion Face
+    drawAiFace(C_CYAN, aiBlinking ? 6 : 38, 0, false);
+    drawCenteredText("GEMINI DESK AI", 120, 132, &FreeSansBold9pt7b, C_WHITE);
+    drawCenteredText("Always-on · Hands-free", 120, 150, &FreeSans9pt7b, C_TEXT_DIM);
 
-    tft.fillRoundRect(20, 150, 200, 42, 21, C_GOOGLE);
-    drawCenteredText("START AI CHAT", 120, 177, &FreeSansBold9pt7b, C_WHITE);
-
-    tft.fillRoundRect(34, 198, 172, 26, 13, aiWakeWordMode ? C_OK_DIM : C_CARD);
-    tft.drawRoundRect(34, 198, 172, 26, 13, aiWakeWordMode ? C_OK : C_BORDER);
-    drawCenteredText(aiWakeWordMode ? "WAKE WORD: ON" : "WAKE WORD: OFF",
-                     120, 216, &FreeSans9pt7b, aiWakeWordMode ? C_OK : C_TEXT_DIM);
+    tft.fillRoundRect(20, 162, 200, 56, 26, C_GOOGLE);
+    drawCenteredText("START AI CHAT", 120, 196, &FreeSansBold9pt7b, C_WHITE);
     drawTileDots(1, C_CYAN);
     flushDisplay();
     return;
@@ -188,15 +180,22 @@ static void drawAiPage() {
 
   if (aiState == AI_LISTENING) {
     drawAiFace(C_CYAN, aiBlinking ? 6 : 38, 0, true);
-    drawCenteredText("LISTENING...", 120, 166, &FreeSansBold9pt7b, C_CYAN);
+    drawCenteredText("SPEAK NOW", 120, 166, &FreeSansBold9pt7b, C_CYAN);
   } else if (aiState == AI_RECORDING) {
     drawAiFace(C_OK, 42, 0, true);
-    drawCenteredText("HEARING YOU...", 120, 166, &FreeSansBold9pt7b, C_OK);
+    float recSec = (millis() - aiRecStartMs) / 1000.0f;
+    char rBuf[24];
+    snprintf(rBuf, sizeof(rBuf), "REC %.1fs", recSec);
+    drawCenteredText(rBuf, 120, 166, &FreeSansBold9pt7b, C_OK);
   } else if (aiState == AI_THINKING) {
     static const int lx[4] = { -8, 0, 8, 0 };
-    drawAiFace(C_GOOGLE, 32, lx[aiThinkFrame % 4], false);
-    drawCenteredText("THINKING...", 120, 152, &FreeSansBold9pt7b, C_GOOGLE);
-    drawCenteredText("Gemini 2.5 AI", 120, 170, &FreeSans9pt7b, C_TEXT_DIM);
+    drawAiFace(C_GOOGLE, 28, lx[aiThinkFrame % 4], false);
+    drawCenteredText(aiStageText.c_str(), 120, 130, &FreeSansBold9pt7b, C_GOOGLE);
+    if (aiHeardText.length() > 0) {
+      drawAiWrappedText("You: " + aiHeardText, 16, 142, 34, 2, C_TEXT_DIM);
+    } else {
+      drawCenteredText("Live backend sync", 120, 152, &FreeSans9pt7b, C_TEXT_DIM);
+    }
   } else if (aiState == AI_SPEAKING) {
     // Mini glowing eyes strip + auto-volume badge + readable word-wrapped reply card!
     tft.fillRoundRect(58,  36, 24, 14, 7, C_OK);
@@ -336,7 +335,7 @@ static void startAiChat() {
     drawAiPage();
     return;
   }
-  logEvent(aiWakeWordMode ? "[AI] Session started (Wake-Word ON)" : "[AI] Session started");
+  logEvent("[AI] Session started");
   setAiFarFieldMic(true);
   aiPreRollPos    = 0;
   aiPreRollFull   = false;
@@ -346,6 +345,9 @@ static void startAiChat() {
   aiVadHpPrevOut  = 0.0f;
   aiTaskStop      = false;
   aiAbortPlayback = false;
+  aiForceSend     = false;
+  aiStageText     = "SENDING AUDIO...";
+  aiHeardText     = "";
   aiUiDirty       = false;
   aiState         = AI_LISTENING;
   aiNextBlinkMs   = millis() + 2800;
@@ -413,8 +415,11 @@ static void aiSendRecordedTurn() {
                 static_cast<unsigned long>(avgRms), aiAutoVolPct);
 
   aiState = AI_THINKING;
+  aiStageText = "SENDING AUDIO...";
+  aiHeardText = "";
   aiThinkFrame = 0;
   aiAbortPlayback = false;
+  aiForceSend = false;
   aiUiDirty = true;
 
   writeAiWavHeader(aiWavBuf, static_cast<uint32_t>(aiRecBytes));
@@ -423,8 +428,7 @@ static void aiSendRecordedTurn() {
   unsigned long reqStartMs = millis();
   HTTPClient http;
   http.setTimeout(28000);
-  String url = String(AI_SERVER_URL) + "/ai_chat_stream?token=" + String(AI_API_TOKEN) +
-               "&wake=" + (aiWakeWordMode ? "1" : "0");
+  String url = String(AI_SERVER_URL) + "/ai_chat_stream?token=" + String(AI_API_TOKEN);
   if (!http.begin(url)) {
     aiQueueLog("[AI] ERR Server connect failed");
     aiLastReply = "Server connect failed";
@@ -441,59 +445,65 @@ static void aiSendRecordedTurn() {
   int code = http.POST(aiWavBuf, totalWavLen);
   if (code == 200) {
     WiFiClient *stream = http.getStreamPtr();
-    uint32_t textLen = 0;
-    if (aiReadExact(stream, reinterpret_cast<uint8_t *>(&textLen), 4, 22000)) {
-      if (textLen == 0) {
-        // Wake-word gate silently ignored background chatter -> back to LISTENING!
-        http.end();
-      } else {
-        if (textLen > 600) textLen = 600;
-        if (aiReadExact(stream, aiRxBuf, textLen, 5000)) {
-          aiLastReply = "";
-          aiLastReply.reserve(textLen + 1);
-          for (uint32_t i = 0; i < textLen; i++) aiLastReply += static_cast<char>(aiRxBuf[i]);
-          aiState = AI_SPEAKING;
-          aiUiDirty = true;
+    bool paEnabled = false;
+    size_t totalPcmBytes = 0;
+    unsigned long firstAudioMs = 0;
 
-          // Stream sentence-by-sentence PCM straight to ES8311 speaker (with instant barge-in!)
+    while (!aiTaskStop && !aiAbortPlayback) {
+      uint8_t ftype = 0;
+      if (!aiReadExact(stream, &ftype, 1, 22000)) break;
+      if (ftype == 0x00) break;  // Clean end-of-stream
+
+      uint32_t flen = 0;
+      if (!aiReadExact(stream, reinterpret_cast<uint8_t *>(&flen), 4, 15000)) break;
+      if (flen > AI_MAX_RX_BYTES) flen = AI_MAX_RX_BYTES;
+      if (flen > 0 && !aiReadExact(stream, aiRxBuf, flen, 15000)) break;
+
+      if (ftype == 0x01) {
+        // Live backend stage update (CLEANING AUDIO... / TRANSCRIBING... / THINKING... / GENERATING VOICE...)
+        aiStageText = "";
+        aiStageText.reserve(flen + 1);
+        for (uint32_t i = 0; i < flen && i < 48; i++) aiStageText += static_cast<char>(aiRxBuf[i]);
+        aiUiDirty = true;
+      } else if (ftype == 0x02) {
+        // Recognized user transcript from Groq Whisper!
+        aiHeardText = "";
+        aiHeardText.reserve(flen + 1);
+        for (uint32_t i = 0; i < flen && i < 120; i++) aiHeardText += static_cast<char>(aiRxBuf[i]);
+        aiUiDirty = true;
+      } else if (ftype == 0x03) {
+        // Final AI reply text -> show immediately!
+        aiLastReply = "";
+        aiLastReply.reserve(flen + 1);
+        for (uint32_t i = 0; i < flen && i < 600; i++) aiLastReply += static_cast<char>(aiRxBuf[i]);
+        aiState = AI_SPEAKING;
+        aiUiDirty = true;
+      } else if (ftype == 0x04 && flen > 0) {
+        // Streaming sentence 16kHz PCM audio chunk -> play live!
+        if (!paEnabled) {
           applySpeakerVolume(aiAutoVolPct);
           digitalWrite(PIN_PA_CTRL, HIGH);
           vTaskDelay(pdMS_TO_TICKS(20));
-
-          size_t totalPcmBytes = 0;
-          unsigned long firstAudioMs = 0;
-          while (!aiTaskStop && !aiAbortPlayback) {
-            uint32_t chunkLen = 0;
-            if (!aiReadExact(stream, reinterpret_cast<uint8_t *>(&chunkLen), 4, 15000)) break;
-            if (chunkLen == 0) break;
-            if (chunkLen > AI_MAX_RX_BYTES) chunkLen = AI_MAX_RX_BYTES;
-            if (!aiReadExact(stream, aiRxBuf, chunkLen, 15000)) break;
-            if (firstAudioMs == 0) firstAudioMs = millis() - reqStartMs;
-            totalPcmBytes += chunkLen;
-            aiPlayReplyPcm(aiRxBuf, chunkLen);
-          }
-          digitalWrite(PIN_PA_CTRL, LOW);
-          http.end();
-
-          char turnLog[112];
-          snprintf(turnLog, sizeof(turnLog), "[AI] Stream %s 1st=%lums rms=%lu vol=%u%% pcm=%uKB",
-                   aiAbortPlayback ? "BARGE-IN" : "OK", firstAudioMs,
-                   static_cast<unsigned long>(avgRms), aiAutoVolPct,
-                   static_cast<unsigned>(totalPcmBytes / 1024));
-          aiQueueLog(turnLog);
-
-          // Echo guard + flush stale DMA mic audio before listening again!
-          vTaskDelay(pdMS_TO_TICKS(aiAbortPlayback ? 120 : 320));
-          static char drain[1024];
-          for (int d = 0; d < 4; d++) audioI2s.readBytes(drain, sizeof(drain));
-        } else {
-          http.end();
+          paEnabled = true;
+          firstAudioMs = millis() - reqStartMs;
         }
+        totalPcmBytes += flen;
+        aiPlayReplyPcm(aiRxBuf, flen);
       }
-    } else {
-      http.end();
-      aiQueueLog("[AI] ERR Empty HTTP 200 stream");
     }
+    if (paEnabled) digitalWrite(PIN_PA_CTRL, LOW);
+    http.end();
+
+    char turnLog[112];
+    snprintf(turnLog, sizeof(turnLog), "[AI] Stream %s 1st=%lums rms=%lu vol=%u%% pcm=%uKB",
+             aiAbortPlayback ? "BARGE-IN" : "OK", firstAudioMs,
+             static_cast<unsigned long>(avgRms), aiAutoVolPct,
+             static_cast<unsigned>(totalPcmBytes / 1024));
+    aiQueueLog(turnLog);
+
+    vTaskDelay(pdMS_TO_TICKS(aiAbortPlayback ? 120 : 320));
+    static char drain[1024];
+    for (int d = 0; d < 4; d++) audioI2s.readBytes(drain, sizeof(drain));
   } else {
     String err = http.getString();
     http.end();
@@ -575,7 +585,7 @@ static void aiAudioTask(void *param) {
 
       if (rms > triggerThresh) {
         aiVoiceHits++;
-        if (aiVoiceHits >= 4) {
+        if (aiVoiceHits >= 6) {  // 6 x 16ms = 96ms steady voice (ignores clicks & key taps)
           aiRecBytes = 0;
           if (aiPreRollFull) {
             size_t tail = AI_PREROLL_BYTES - aiPreRollPos;
@@ -588,7 +598,9 @@ static void aiAudioTask(void *param) {
           }
           aiTurnRmsSum   = rms;
           aiTurnRmsCount = 1;
+          aiRecStartMs   = now;
           aiLastSpeechMs = now;
+          aiForceSend    = false;
           aiState = AI_RECORDING;
           aiUiDirty = true;
         }
@@ -614,7 +626,8 @@ static void aiAudioTask(void *param) {
         aiTurnRmsSum += rms;
         aiTurnRmsCount++;
       }
-      if ((aiRecBytes >= 16000 && (now - aiLastSpeechMs >= 1750)) ||
+      if (aiForceSend ||
+          (aiRecBytes >= 16000 && (now - aiLastSpeechMs >= 1650)) ||
           aiRecBytes >= AI_MAX_PCM_BYTES - 2048) {
         aiSendRecordedTurn();
       }
@@ -651,13 +664,13 @@ static void serviceAiDeskCompanion() {
     }
   }
 
-  // Smooth non-blocking visualizer bar updates on Core 1 (0ms audio blocking!)
+  // Smooth non-blocking visualizer bar + timer updates on Core 1 (0ms audio blocking!)
   if (aiState == AI_LISTENING && now - aiAnimMs >= 90) {
     aiAnimMs = now;
     drawAiBarsFast(C_CYAN);
-  } else if (aiState == AI_RECORDING && now - aiAnimMs >= 80) {
+  } else if (aiState == AI_RECORDING && now - aiAnimMs >= 180) {
     aiAnimMs = now;
-    drawAiBarsFast(C_OK);
+    drawAiPage();
   } else if (aiState == AI_THINKING && now - aiAnimMs >= 260) {
     aiAnimMs = now;
     aiThinkFrame++;
@@ -667,16 +680,16 @@ static void serviceAiDeskCompanion() {
 
 static void handleAiTouch(int16_t tx, int16_t ty) {
   if (aiState == AI_IDLE) {
-    if (ty >= 148 && ty <= 192) {
+    if (ty >= 152 && ty <= 224) {
       startAiChat();
-    } else if (ty >= 195 && ty <= 228) {
-      aiWakeWordMode = !aiWakeWordMode;
-      prefs.putBool("aiwake", aiWakeWordMode);
-      drawAiPage();
     }
     return;
   }
-  // Instant tap-to-interrupt (barge-in) while AI is speaking!
+  // Tap face during RECORDING to send immediately; tap reply during SPEAKING to interrupt!
+  if (aiState == AI_RECORDING && ty >= 30 && ty < 180) {
+    aiForceSend = true;
+    return;
+  }
   if (aiState == AI_SPEAKING && ty >= 30 && ty < 180) {
     aiAbortPlayback = true;
     return;

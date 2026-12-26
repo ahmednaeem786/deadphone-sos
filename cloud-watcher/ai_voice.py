@@ -25,7 +25,7 @@ import requests
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash").strip()
 AI_USE_SEARCH = os.getenv("AI_USE_SEARCH", "0").strip().lower() in ("1", "true", "yes")
 GROQ_STT_MODEL = os.getenv("GROQ_STT_MODEL", "whisper-large-v3-turbo").strip()
-TTS_VOICE = os.getenv("AI_TTS_VOICE", "en-US-AndrewMultilingualNeural").strip()
+TTS_VOICE = os.getenv("AI_TTS_VOICE", "en-US-ChristopherNeural").strip()
 MAX_TURNS = 10
 SESSION_TTL_SECONDS = 1800  # Auto-reset conversation after 30 min idle
 
@@ -39,18 +39,6 @@ SYSTEM_PROMPT = (
 
 _HISTORY: list[dict] = []
 _LAST_TURN_TS: float = 0.0
-_WAKE_ACTIVE_UNTIL: float = 0.0
-
-_WAKE_PHRASES = (
-    "hey gemini",
-    "ok gemini",
-    "gemini",
-    "hey nova",
-    "jarvis",
-    "hey jarvis",
-    "hey box",
-    "hey assistant",
-)
 
 _GEO_CACHE: dict = {"lat": None, "lon": None, "place": ""}
 _WEATHER_CACHE: dict = {"lat": None, "lon": None, "ts": 0.0, "summary": "", "tz_name": "Asia/Kuala_Lumpur", "utc_offset": 8 * 3600}
@@ -179,10 +167,9 @@ def _get_live_context(latest_loc: dict | None = None) -> str:
 
 
 def reset_chat() -> None:
-    global _HISTORY, _LAST_TURN_TS, _WAKE_ACTIVE_UNTIL
+    global _HISTORY, _LAST_TURN_TS
     _HISTORY = []
     _LAST_TURN_TS = 0.0
-    _WAKE_ACTIVE_UNTIL = 0.0
 
 
 def enhance_mic_wav(wav_bytes: bytes) -> bytes:
@@ -400,35 +387,35 @@ def handle_voice_turn(wav_bytes: bytes, latest_loc: dict | None = None) -> bytes
     return struct.pack("<I", len(text_bytes)) + text_bytes + pcm_bytes
 
 
-def stream_voice_turn(
-    wav_bytes: bytes,
-    latest_loc: dict | None = None,
-    wake_mode: bool = False,
-):
-    """Stream framed reply: [4B text_len][UTF-8 text], then [4B pcm_len][PCM]... + [4B 0].
-
-    When wake_mode=True and conversation has been idle > 35s, ignores background chatter
-    that does not contain a wake phrase (returns [4B 0] immediately with zero Gemini call).
+def _pack_frame(ftype: int, payload: bytes = b"") -> bytes:
+    """Typed stream packet: [1B type][4B LE len][payload].
+      0x01 = Live backend stage text (e.g. TRANSCRIBING..., THINKING...)
+      0x02 = Recognized user transcript (You: ...)
+      0x03 = Final AI reply text
+      0x04 = 16 kHz mono PCM sentence audio chunk
+      0x00 = End of stream
     """
-    global _WAKE_ACTIVE_UNTIL
+    if ftype == 0:
+        return b"\x00"
+    return struct.pack("<BI", ftype, len(payload)) + payload
+
+
+def stream_voice_turn(wav_bytes: bytes, latest_loc: dict | None = None):
+    """Stream real-time backend stages, transcript, reply text, and sentence PCM chunks."""
     t0 = time.time()
+    yield _pack_frame(0x01, b"CLEANING AUDIO...")
     clean_wav = enhance_mic_wav(wav_bytes)
+
+    yield _pack_frame(0x01, b"TRANSCRIBING...")
     transcript = _transcribe_groq_whisper(clean_wav)
+    if transcript:
+        yield _pack_frame(0x02, transcript.encode("utf-8"))
 
-    now = time.time()
-    if wake_mode and now > _WAKE_ACTIVE_UNTIL:
-        low = transcript.lower()
-        if not any(p in low for p in _WAKE_PHRASES):
-            print(f"  [AI-VOICE] Wake-gate ignored chatter: {transcript[:60]!r}")
-            yield struct.pack("<I", 0)
-            return
-
+    yield _pack_frame(0x01, b"THINKING...")
     reply_text = _call_gemini_text_or_audio(clean_wav, transcript, latest_loc=latest_loc)
-    _WAKE_ACTIVE_UNTIL = time.time() + 35.0
     t1 = time.time()
 
-    text_bytes = reply_text.encode("utf-8")
-    yield struct.pack("<I", len(text_bytes)) + text_bytes
+    yield _pack_frame(0x03, reply_text.encode("utf-8"))
 
     sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+", reply_text) if s.strip()]
     if not sentences:
@@ -436,14 +423,16 @@ def stream_voice_turn(
 
     total_kb = 0
     for idx, sent in enumerate(sentences):
+        if idx == 0:
+            yield _pack_frame(0x01, b"GENERATING VOICE...")
         pcm = synthesize_pcm_16k(sent)
         if pcm:
             total_kb += len(pcm) // 1024
-            yield struct.pack("<I", len(pcm)) + pcm
+            yield _pack_frame(0x04, pcm)
             if idx == 0:
                 print(
                     f"  [AI-VOICE] Stream 1st-chunk={time.time() - t0:.2f}s "
                     f"(LLM={t1 - t0:.2f}s) chunks={len(sentences)} reply={reply_text[:70]!r}"
                 )
-    yield struct.pack("<I", 0)
+    yield _pack_frame(0x00)
     print(f"  [AI-VOICE] Stream complete total={time.time() - t0:.2f}s pcm={total_kb}KB")
