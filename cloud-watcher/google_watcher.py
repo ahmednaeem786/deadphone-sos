@@ -187,9 +187,19 @@ def record_location(network: str, label: str, report: dict) -> None:
         key = (entry["network"], entry["label"], entry["timestamp"])
         if any((h.get("network"), h.get("label"), h.get("timestamp")) == key for h in hist):
             return
-        hist.append(entry)
         hist.sort(key=lambda r: r.get("timestamp", 0), reverse=True)
-        hist = hist[:40]
+        # Collapse stationary repeats (~16m) of the same label so sitting at a desk never erases travel trails
+        if (
+            hist
+            and hist[0].get("label") == entry["label"]
+            and entry["timestamp"] >= hist[0].get("timestamp", 0)
+            and abs(float(hist[0].get("latitude", 0)) - entry["latitude"]) < 0.00015
+            and abs(float(hist[0].get("longitude", 0)) - entry["longitude"]) < 0.00015
+        ):
+            hist[0] = entry
+        else:
+            hist.insert(0, entry)
+        hist = hist[:500]
         HISTORY_PATH.parent.mkdir(parents=True, exist_ok=True)
         HISTORY_PATH.write_text(json.dumps(hist, indent=2), encoding="utf-8")
 
@@ -541,7 +551,7 @@ async function loadData() {
       return;
     }
     const pts = [];
-    list.slice(0, 20).forEach((p, idx) => {
+    list.slice(0, 100).forEach((p, idx) => {
       pts.push([p.latitude, p.longitude]);
       const isSos = p.label === "SOS";
       const isApple = (p.network || "").toLowerCase().includes("apple");
