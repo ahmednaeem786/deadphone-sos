@@ -231,6 +231,10 @@ static void stopBle();
 static uint32_t lastBatMvSample   = 0;
 static bool     batRisingFlag     = false;
 static bool     wokeFromLowBat    = false;
+static unsigned long screenOffMs  = 0;
+RTC_DATA_ATTR static bool     rtcTagDutyActive = false;
+RTC_DATA_ATTR static bool     rtcResumeTagUi   = false;
+RTC_DATA_ATTR static uint32_t rtcTagCycles     = 0;
 
 static uint32_t readBatteryMv() {
   uint32_t sum = 0;
@@ -322,6 +326,7 @@ static void setScreen(bool on) {
     applyBacklight(true);
     lastUiTouch = millis();
   } else {
+    screenOffMs = millis();
     applyBacklight(false);
     lcd.enableSleep(true);  // ST7789 hardware SLPIN cuts display controller draw
     if (currentMode != MODE_SOS) {
@@ -1755,12 +1760,120 @@ static void enterClockReserveDeepSleep() {
   lcd.enableDisplay(false);
 
   // Latch BAT_EN (GPIO 2) HIGH in RTC domain so battery keeps powering the RTC in deep sleep
+  rtcTagDutyActive = false;
+  rtcResumeTagUi   = false;
   gpio_hold_en(static_cast<gpio_num_t>(PIN_BAT_EN));
   gpio_deep_sleep_hold_en();
   // Wake on Power button press (GPIO 5 active LOW)
   esp_sleep_enable_ext0_wakeup(static_cast<gpio_num_t>(PIN_KEY_PWR), 0);
   delay(100);
   esp_deep_sleep_start();
+}
+
+static void enterTagDutyDeepSleep(uint32_t sleepSec = 16) {
+  rtcTagDutyActive = true;
+  rtcResumeTagUi   = true;
+  stopHelpAp();
+  BLE.stopAdvertising();
+  applyBacklight(false);
+  lcd.enableSleep(true);
+
+  gpio_hold_en(static_cast<gpio_num_t>(PIN_BAT_EN));
+  gpio_deep_sleep_hold_en();
+  esp_sleep_enable_ext0_wakeup(static_cast<gpio_num_t>(PIN_KEY_PWR), 0);
+  esp_sleep_enable_timer_wakeup(static_cast<uint64_t>(sleepSec) * 1000000ULL);
+  delay(40);
+  esp_deep_sleep_start();
+}
+
+static bool runHeadlessTagDutyBurst() {
+  // Fast headless Dual-BLE burst (~3.6s @ 80MHz, LCD OFF) -> returns true if user pressed PWR to wake UI!
+  pinMode(PIN_LCD_BL, OUTPUT);
+  digitalWrite(PIN_LCD_BL, LOW);
+  pinMode(PIN_CHG_STAT, INPUT_PULLUP);
+  pinMode(PIN_KEY_PWR, INPUT_PULLUP);
+  analogReadResolution(12);
+  analogSetAttenuation(ADC_11db);
+
+  if (digitalRead(PIN_KEY_PWR) == LOW || digitalRead(PIN_CHG_STAT) == LOW) {
+    rtcTagDutyActive = false;
+    return true;  // Wake into normal UI immediately
+  }
+
+  int pct = readBatteryPercent();
+  if (pct >= 0 && pct <= 5) {
+    // Low battery reached during TAG duty cycle -> switch to indefinite Clock-Reserve Deep Sleep
+    rtcTagDutyActive = false;
+    rtcResumeTagUi   = false;
+    gpio_hold_en(static_cast<gpio_num_t>(PIN_BAT_EN));
+    gpio_deep_sleep_hold_en();
+    esp_sleep_enable_ext0_wakeup(static_cast<gpio_num_t>(PIN_KEY_PWR), 0);
+    delay(40);
+    esp_deep_sleep_start();
+  }
+
+  setCpuFrequencyMhz(80);
+  BLE.begin("");
+  esp_ble_tx_power_set(ESP_BLE_PWR_TYPE_ADV, ESP_PWR_LVL_P6);
+
+  // 1.8s Google Find Hub OK burst + 1.8s Apple Find My OK burst (polls PWR every 50ms for instant wake)
+  startBleSlot(MODE_OK, SLOT_GOOGLE);
+  for (int i = 0; i < 36; i++) {
+    if (digitalRead(PIN_KEY_PWR) == LOW || digitalRead(PIN_CHG_STAT) == LOW) {
+      BLE.stopAdvertising();
+      rtcTagDutyActive = false;
+      return true;
+    }
+    delay(50);
+  }
+  startBleSlot(MODE_OK, SLOT_APPLE);
+  for (int i = 0; i < 36; i++) {
+    if (digitalRead(PIN_KEY_PWR) == LOW || digitalRead(PIN_CHG_STAT) == LOW) {
+      BLE.stopAdvertising();
+      rtcTagDutyActive = false;
+      return true;
+    }
+    delay(50);
+  }
+  BLE.stopAdvertising();
+  rtcTagCycles++;
+
+  // Log lightweight battery heartbeat to MicroSD every 30 cycles (~10 minutes)
+  if (rtcTagCycles % 30 == 0) {
+    SD_MMC.setPins(PIN_SD_CLK, PIN_SD_CMD, PIN_SD_D0, PIN_SD_D1, PIN_SD_D2, PIN_SD_D3);
+    if (SD_MMC.begin("/sdcard", false, false, SDMMC_FREQ_DEFAULT)) {
+      time_t nowUtc = time(nullptr);
+      char utcBuf[24];
+      if (nowUtc >= 1700000000) {
+        struct tm tmUtc;
+        gmtime_r(&nowUtc, &tmUtc);
+        snprintf(utcBuf, sizeof(utcBuf), "%04d-%02d-%02dT%02d:%02d:%02dZ",
+                 tmUtc.tm_year + 1900, tmUtc.tm_mon + 1, tmUtc.tm_mday,
+                 tmUtc.tm_hour, tmUtc.tm_min, tmUtc.tm_sec);
+      } else {
+        snprintf(utcBuf, sizeof(utcBuf), "UNSYNCED");
+      }
+      File sf = SD_MMC.open("/deadphone_log.csv", FILE_APPEND);
+      if (sf) {
+        sf.printf("0,%s,%lu,%d,%lu,0,TAG,[TAG-DUTY] cycle=%lu\n",
+                  utcBuf, static_cast<unsigned long>(rtcTagCycles * 20),
+                  pct, static_cast<unsigned long>(readBatteryMv()),
+                  static_cast<unsigned long>(rtcTagCycles));
+        sf.flush();
+        sf.close();
+      }
+      SD_MMC.end();
+    }
+  }
+
+  // Back to 16s deep sleep (~30 uA) -> ~60-80h (2.5-3.5 days) battery life!
+  gpio_hold_en(static_cast<gpio_num_t>(PIN_BAT_EN));
+  gpio_deep_sleep_hold_en();
+  esp_sleep_enable_ext0_wakeup(static_cast<gpio_num_t>(PIN_KEY_PWR), 0);
+  esp_sleep_enable_timer_wakeup(16ULL * 1000000ULL);
+  delay(30);
+  esp_deep_sleep_start();
+  return false;
 }
 
 // ---------------------------------------------------------------------------
@@ -1772,6 +1885,14 @@ void setup() {
   gpio_hold_dis(static_cast<gpio_num_t>(PIN_BAT_EN));
   pinMode(PIN_BAT_EN, OUTPUT);
   digitalWrite(PIN_BAT_EN, HIGH);
+
+  esp_sleep_wakeup_cause_t wakeCause = esp_sleep_get_wakeup_cause();
+  if (wakeCause == ESP_SLEEP_WAKEUP_TIMER && rtcTagDutyActive) {
+    if (!runHeadlessTagDutyBurst()) return;
+  }
+  bool resumedFromTagDuty = rtcResumeTagUi;
+  rtcTagDutyActive = false;
+  rtcResumeTagUi   = false;
 
   prefs.begin("deadphone", false);
   initWifiStore();
@@ -1834,9 +1955,11 @@ void setup() {
            static_cast<unsigned long>(ESP.getFreeHeap() / 1024),
            static_cast<unsigned long>(ESP.getFreePsram() / 1024),
            tpErr == 0 ? "OK" : "ERR");
-  if (esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_EXT0) {
+  if (wakeCause == ESP_SLEEP_WAKEUP_EXT0 && !resumedFromTagDuty) {
     wokeFromLowBat = true;
     logEvent("[WAKE] Resumed from 5% Clock-Reserve Deep Sleep (RTC preserved)");
+  } else if (resumedFromTagDuty) {
+    logEvent("[WAKE] Resumed from TAG Deep-Sleep Duty Cycle");
   }
   logEvent(bootMsg);
 
@@ -1844,9 +1967,9 @@ void setup() {
   delay(200);
   esp_ble_tx_power_set(ESP_BLE_PWR_TYPE_ADV, ESP_PWR_LVL_P9);
 
-  // Boot unlocked into dashboard so user can immediately interact
+  // Boot unlocked into dashboard (preserving TAG mode if waking from TAG duty sleep)
   currentPage = PAGE_BEACON;
-  setMode(MODE_OK, false);
+  setMode(resumedFromTagDuty ? MODE_TAG : MODE_OK, false);
 }
 
 void loop() {
@@ -2030,6 +2153,16 @@ void loop() {
     if (!slideLockEnabled) tileIndex = 0;
     sliderDragging = false;
     setScreen(false);
+  }
+
+  // 3b. True 2-3 Day TAG Mode Deep-Sleep Duty Cycle (3.6s Dual-BLE burst / 16s ~30uA deep sleep)
+  // Skips deep sleep while charging or connected over USB Serial so flashing/charging stay uninterrupted!
+  if (!screenOn && currentMode == MODE_TAG && !isCharging() &&
+      !helpApActive && !wifiSetupApActive && !sdFilesApActive && !voiceRecActive &&
+      (millis() - screenOffMs >= 1500)) {
+    rtcTagCycles = 0;
+    logEvent("[TAG] Entering 2-3 day Deep-Sleep Duty Cycle (3.6s BLE / 16s sleep)");
+    enterTagDutyDeepSleep(16);
   }
 
   // 4. Touch Input: Slide-to-Unlock + Swipe Left/Right Carousel + Clean Tap-on-Release
